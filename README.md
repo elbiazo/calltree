@@ -10,6 +10,7 @@ Generates calltree and callgraph for a function.
 
 ## Releases
 
+* 3.1 -- Demangling compatibility and bug fixes (BFS depth expansion, transitive dirty invalidation, cycle-safe search pruning, navigation & pinning fixes).
 * 3.0 -- Graph-backed call data + Python API (`networkx`), optimization, better search, big-binary support, call-graph export, recursion markers, colored/clickable graph nodes.
 * 2.1 -- Bug Fix
 * 2.0 -- Multiview Support
@@ -22,7 +23,7 @@ Generates calltree and callgraph for a function.
 
 This plugin requires the following minimum version of Binary Ninja:
 
- * 2966
+ * 4526
 
 ## License
 

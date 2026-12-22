@@ -23,6 +23,7 @@ and cached per :class:`~binaryninja.binaryview.BinaryView` via
 
 from __future__ import annotations
 
+from collections import deque
 import re
 import threading
 import weakref
@@ -71,6 +72,15 @@ def _safe_demangle(bv, name):
         return name
 
 
+def _addr_of(node):
+    """Extract a function start address from a Function or int (rejecting bool)."""
+    if isinstance(node, bool):
+        return None
+    if isinstance(node, int):
+        return node
+    return getattr(node, "start", None)
+
+
 def _dedup_by_addr(funcs):
     """Deduplicate function-like objects by start address (order-preserving)."""
     seen = {}
@@ -95,9 +105,9 @@ def gather_subtree(root_func, is_caller, max_depth, max_nodes=None):
     edges = []
     expanded = set()
     visited = {root_func.start}
-    frontier = [(root_func, 0)]
+    frontier = deque([(root_func, 0)])
     while frontier and (max_nodes is None or len(visited) < max_nodes):
-        cur, depth = frontier.pop()
+        cur, depth = frontier.popleft()
         if depth >= max_depth:
             continue
         try:
@@ -105,16 +115,251 @@ def gather_subtree(root_func, is_caller, max_depth, max_nodes=None):
         except Exception:
             neighbors = []
         seen = set()
+        capped = False
         for nb in neighbors:
             if nb is None or nb.start in seen:
                 continue
             seen.add(nb.start)
+            if max_nodes is not None and nb.start not in visited and len(visited) >= max_nodes:
+                capped = True
+                break
             edges.append((cur, nb))
             if nb.start not in visited:
                 visited.add(nb.start)
                 frontier.append((nb, depth + 1))
-        expanded.add(cur.start)
+        if not capped:
+            expanded.add(cur.start)
     return edges, expanded
+
+
+def same_function(a, b) -> bool:
+    """Compare two Binary Ninja ``Function`` wrappers by value/address rather than
+    Python object identity (``location.getFunction()`` returns a fresh wrapper on
+    each call).
+    """
+    if a is b:
+        return True
+    if a is None or b is None:
+        return False
+    try:
+        if a == b:
+            return True
+    except Exception:
+        pass
+    a_start, b_start = getattr(a, "start", None), getattr(b, "start", None)
+    if a_start is None or a_start != b_start:
+        return False
+    return getattr(a, "view", None) == getattr(b, "view", None)
+
+
+def _compute_sccs(keep, adj, radj):
+    """Iterative Kosaraju SCC decomposition over ``keep`` nodes."""
+    seen = set()
+    order = []
+    for start in keep:
+        if start in seen:
+            continue
+        seen.add(start)
+        stack = [[start, iter(adj.get(start, ()))]]
+        while stack:
+            u, it = stack[-1]
+            advanced = False
+            for child in it:
+                v = child.start
+                if v in keep and v not in seen:
+                    seen.add(v)
+                    stack.append([v, iter(adj.get(v, ()))])
+                    advanced = True
+                    break
+            if not advanced:
+                stack.pop()
+                order.append(u)
+
+    scc_id = {}
+    scc_sizes = {}
+    cid = 0
+    for start in reversed(order):
+        if start in scc_id:
+            continue
+        scc_id[start] = cid
+        size = 1
+        q = [start]
+        while q:
+            u = q.pop()
+            for p in radj.get(u, ()):
+                if p in keep and p not in scc_id:
+                    scc_id[p] = cid
+                    size += 1
+                    q.append(p)
+        scc_sizes[cid] = size
+        cid += 1
+    return scc_id, scc_sizes
+
+
+def _can_reach_match(
+    c_addr, path_set, matches, keep, adj, scc_id, scc_sizes, active_sccs
+) -> bool:
+    """True if descending into ``c_addr`` can reach a match in the cycle-bounded
+    unrolled tree without traversing an already-visited non-match ancestor.
+    """
+    if c_addr not in keep:
+        return False
+    if c_addr in matches:
+        return True
+    if c_addr in path_set:
+        return False  # non-matching cycle leaf: terminates without a match
+    cid = scc_id[c_addr]
+    if scc_sizes[cid] == 1 or active_sccs.get(cid, 0) == 0:
+        return True
+    q = deque([c_addr])
+    visited_local = {c_addr}
+    while q:
+        u = q.popleft()
+        for nb in adj.get(u, ()):
+            v = nb.start
+            if v not in keep:
+                continue
+            if v in matches or scc_id[v] != cid:
+                return True
+            if v not in path_set and v not in visited_local:
+                visited_local.add(v)
+                q.append(v)
+    return False
+
+
+def collect_tree_rows(bv, root_func, is_caller, budget, needle=None, demangler=None):
+    """Walk the whole subtree (BN reads only) and return pre-order rows
+    ``(func, name, is_match, level, is_recursive)`` for a tree bounded by ``budget``.
+
+    With ``needle`` the tree is pruned to the paths leading to name matches
+    (``is_match`` marks them) and ``found`` is False when nothing matches. With
+    ``needle=None`` the full reachable tree is returned (``found`` always True).
+    ``is_recursive`` marks a node that repeats an ancestor on its path (a cycle
+    leaf, e.g. A -> B -> A). Touches only Binary Ninja reads, so it is safe to run
+    off the main thread.
+    """
+    demangle_fn = demangle_name if demangler is None else demangler
+    try:
+        # max_nodes=None (unbounded) on purpose: the walk must visit the *entire*
+        # subtree so search finds every match and every ancestor path to it. `budget`
+        # is only a cap on how many rows we later emit (the DFS below), not on the walk
+        # — capping the walk here (e.g. at SEARCH_TREE_NODES) would silently drop
+        # matches that live beyond the cap in a large subtree.
+        edges, _ = gather_subtree(root_func, is_caller, 10 ** 9, None)
+    except Exception:
+        edges = []
+
+    funcs = {root_func.start: root_func}
+    adj = {}
+    radj = {}
+    for parent, child in edges:
+        funcs.setdefault(parent.start, parent)
+        funcs.setdefault(child.start, child)
+        adj.setdefault(parent.start, []).append(child)
+        radj.setdefault(child.start, []).append(parent.start)
+
+    names = {}
+    for addr, fn in funcs.items():
+        try:
+            names[addr] = demangle_fn(bv, fn.name) or fn.name or f"sub_{addr:x}"
+        except Exception:
+            names[addr] = getattr(fn, "name", "") or f"sub_{addr:x}"
+
+    if needle is None:
+        keep = None  # keep everything (full "expand all" tree)
+        matches = set()
+        scc_id = {}
+        scc_sizes = {}
+    else:
+        matches = {addr for addr, name in names.items() if needle in name.lower()}
+        if not matches:
+            return [], False
+        # keep = matches plus every ancestor that can reach one (reverse BFS).
+        keep = set(matches)
+        stack = list(matches)
+        while stack:
+            for parent_addr in radj.get(stack.pop(), ()):
+                if parent_addr not in keep:
+                    keep.add(parent_addr)
+                    stack.append(parent_addr)
+        scc_id, scc_sizes = _compute_sccs(keep, adj, radj)
+
+    # Iterative pre-order DFS over kept nodes (iterative to avoid deep recursion),
+    # with a per-branch cycle guard.
+    rows = []
+    remaining = budget
+    root_addr = root_func.start
+    path_set = {root_addr}
+    active_sccs = {}
+    if keep is not None and root_addr in scc_id:
+        active_sccs[scc_id[root_addr]] = 1
+    dfs = [[iter(adj.get(root_addr, ())), root_addr]]
+    while dfs and remaining > 0:
+        it, node_addr = dfs[-1]
+        child = None
+        for candidate in it:
+            if keep is None or _can_reach_match(
+                candidate.start,
+                path_set,
+                matches,
+                keep,
+                adj,
+                scc_id,
+                scc_sizes,
+                active_sccs,
+            ):
+                child = candidate
+                break
+        if child is None:
+            dfs.pop()
+            path_set.discard(node_addr)
+            if keep is not None and node_addr in scc_id:
+                ncid = scc_id[node_addr]
+                cnt = active_sccs.get(ncid, 0)
+                if cnt <= 1:
+                    active_sccs.pop(ncid, None)
+                else:
+                    active_sccs[ncid] = cnt - 1
+            continue
+        is_recursive = child.start in path_set
+        rows.append(
+            (
+                child,
+                names.get(child.start, ""),
+                child.start in matches,
+                len(dfs),
+                is_recursive,
+            )
+        )
+        remaining -= 1
+        # For a search, each branch ends at the matched function: don't descend past
+        # a match. (needle is None => the full "expand all" tree, always descend.)
+        ends_here = needle is not None and child.start in matches
+        if not ends_here and not is_recursive:
+            c_addr = child.start
+            path_set.add(c_addr)
+            if keep is not None and c_addr in scc_id:
+                ccid = scc_id[c_addr]
+                active_sccs[ccid] = active_sccs.get(ccid, 0) + 1
+            dfs.append([iter(adj.get(c_addr, ())), c_addr])
+
+    if needle is not None:
+        if rows:
+            # Trim any trailing non-matching ancestors cut mid-branch when `budget`
+            # was exhausted before their match leaf could be emitted.
+            kept_rev = []
+            child_depths = set()
+            for row in reversed(rows):
+                _fn, _nm, is_match, level, _rec = row
+                has_child = (level + 1) in child_depths
+                child_depths = {d for d in child_depths if d <= level}
+                if is_match or has_child:
+                    kept_rev.append(row)
+                    child_depths.add(level)
+            rows = list(reversed(kept_rev))
+        if not rows:
+            return [], False
+    return rows, True
 
 
 class CallGraph:
@@ -184,6 +429,17 @@ class CallGraph:
                 return None
         return None
 
+    def _live_func_for(self, addr):
+        getter = getattr(self.bv, "get_function_at", None)
+        if getter is not None:
+            try:
+                return getter(addr)
+            except Exception:
+                return None
+        if self.graph.has_node(addr):
+            return self.graph.nodes[addr].get("func")
+        return None
+
     def _funcs_for(self, addrs):
         return [self._func_for(a) for a in addrs]
 
@@ -221,15 +477,30 @@ class CallGraph:
         key = (root_addr, direction)
         if self._expanded.get(key, -1) >= max_depth:
             return
-        self._expanded[key] = max_depth
+        if max_depth <= 0:
+            self._expanded[key] = 0
+            return
 
+        truncated = False
         visited = {root_addr}
-        frontier = [(func, 0)]
+        frontier = deque([(func, 0)])
         while frontier:
-            cur_func, depth = frontier.pop()
+            cur_func, depth = frontier.popleft()
             if depth >= max_depth:
                 continue
+            if max_nodes is not None and self.graph.number_of_nodes() >= max_nodes:
+                truncated = True
+                break
+            node_truncated = False
             for neighbor in _dedup_by_addr(self._neighbor_funcs(cur_func, direction)):
+                if (
+                    max_nodes is not None
+                    and not self.graph.has_node(neighbor.start)
+                    and self.graph.number_of_nodes() >= max_nodes
+                ):
+                    node_truncated = True
+                    truncated = True
+                    break
                 nb_addr = self.add_function(neighbor)
                 if direction == "callees":
                     self.graph.add_edge(cur_func.start, nb_addr)
@@ -238,8 +509,15 @@ class CallGraph:
                 if nb_addr not in visited:
                     visited.add(nb_addr)
                     frontier.append((neighbor, depth + 1))
-            if max_nodes is not None and self.graph.number_of_nodes() >= max_nodes:
+            if not node_truncated:
+                cur_key = (cur_func.start, direction)
+                if self._expanded.get(cur_key, -1) < 1:
+                    self._expanded[cur_key] = 1
+            else:
                 break
+
+        if not truncated:
+            self._expanded[key] = max(self._expanded.get(key, -1), max_depth)
 
     # ------------------------------------------------------------------ #
     # Dirty tracking (granular invalidation)
@@ -250,7 +528,7 @@ class CallGraph:
         Only records the address; the graph is mutated later by :meth:`apply_dirty`
         on the main thread, so this is safe to call from analysis worker threads.
         """
-        addr = node if isinstance(node, int) else getattr(node, "start", None)
+        addr = _addr_of(node)
         if addr is not None:
             with self._dirty_lock:
                 self._dirty.add(addr)
@@ -259,20 +537,64 @@ class CallGraph:
         """Rebuild-on-next-use any functions flagged dirty (MAIN thread only).
 
         Removes each dirtied node (dropping its now-stale edges) and clears the
-        expansion memo for it and its former neighbors, so the correct edges are
-        re-read from analysis the next time those nodes are expanded.
+        expansion memo for it and any transitively affected callers/callees (both
+        former edges in the graph and newly discovered live neighbors), so the
+        correct edges are re-read from analysis the next time those nodes are
+        expanded.
         """
         with self._dirty_lock:
             if not self._dirty:
                 return
             dirty = list(self._dirty)
             self._dirty.clear()
+
+        callee_seeds = set()
+        caller_seeds = set()
         for addr in dirty:
             if self.graph.has_node(addr):
-                for succ in list(self.graph.successors(addr)):
-                    self._expanded.pop((succ, "callers"), None)
-                for pred in list(self.graph.predecessors(addr)):
-                    self._expanded.pop((pred, "callees"), None)
+                callee_seeds.add(addr)
+                caller_seeds.add(addr)
+            live_func = self._live_func_for(addr)
+            if live_func is not None:
+                try:
+                    for caller in live_func.callers:
+                        c_addr = getattr(caller, "start", None)
+                        if c_addr is not None and self.graph.has_node(c_addr):
+                            callee_seeds.add(c_addr)
+                except Exception:
+                    pass
+                try:
+                    for callee in live_func.callees:
+                        c_addr = getattr(callee, "start", None)
+                        if c_addr is not None and self.graph.has_node(c_addr):
+                            caller_seeds.add(c_addr)
+                except Exception:
+                    pass
+
+        # Walk backward (predecessors) from callee_seeds to clear stale "callees" memos.
+        seen_anc = set(callee_seeds)
+        work = deque(callee_seeds)
+        while work:
+            cur = work.popleft()
+            self._expanded.pop((cur, "callees"), None)
+            for pred in self.graph.predecessors(cur):
+                if pred not in seen_anc:
+                    seen_anc.add(pred)
+                    work.append(pred)
+
+        # Walk forward (successors) from caller_seeds to clear stale "callers" memos.
+        seen_desc = set(caller_seeds)
+        work = deque(caller_seeds)
+        while work:
+            cur = work.popleft()
+            self._expanded.pop((cur, "callers"), None)
+            for succ in self.graph.successors(cur):
+                if succ not in seen_desc:
+                    seen_desc.add(succ)
+                    work.append(succ)
+
+        for addr in dirty:
+            if self.graph.has_node(addr):
                 self.graph.remove_node(addr)
             self._expanded.pop((addr, "callees"), None)
             self._expanded.pop((addr, "callers"), None)
@@ -282,7 +604,7 @@ class CallGraph:
 
         Lets callers avoid a Binary Ninja read when the answer is already known.
         """
-        addr = getattr(func, "start", func if isinstance(func, int) else None)
+        addr = _addr_of(func)
         return addr is not None and self._expanded.get((addr, direction), -1) >= min_depth
 
     def ingest_subtree(self, edges, expanded, is_caller):
@@ -314,20 +636,24 @@ class CallGraph:
         self.apply_dirty()
         funcs = list(getattr(self.bv, "functions", None) or [])
         total = len(funcs)
+        cancelled = False
         for i, func in enumerate(funcs):
             if is_cancelled is not None and is_cancelled():
+                cancelled = True
                 break
             self.add_function(func)
             for callee in _dedup_by_addr(self._neighbor_funcs(func, "callees")):
                 self.add_function(callee)
                 self.graph.add_edge(func.start, callee.start)
-            self._expanded[(func.start, "callees")] = 1
+            if self._expanded.get((func.start, "callees"), -1) < 1:
+                self._expanded[(func.start, "callees")] = 1
             if progress is not None:
                 progress(i + 1, total)
-        # The whole graph is present now, so every node's callers are known too.
-        for addr in list(self.graph.nodes):
-            self._expanded.setdefault((addr, "callers"), 1)
-            self._expanded.setdefault((addr, "callees"), 1)
+        if not cancelled:
+            # The whole graph is present now, so every node's callers are known too.
+            for addr in list(self.graph.nodes):
+                self._expanded.setdefault((addr, "callers"), 1)
+                self._expanded.setdefault((addr, "callees"), 1)
         return self
 
     # ------------------------------------------------------------------ #
@@ -372,7 +698,7 @@ class CallGraph:
         re-demangle on every rendered row; falls back to demangling on the fly, and
         finally to ``sub_<addr>`` so a row is never blank (e.g. unnamed thunks).
         """
-        addr = getattr(func, "start", func if isinstance(func, int) else None)
+        addr = _addr_of(func)
         name = ""
         if addr is not None and self.graph.has_node(addr):
             data = self.graph.nodes[addr]

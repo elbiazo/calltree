@@ -38,7 +38,11 @@ from binaryninja.enums import SymbolType
 from binaryninjaui import getThemeColor
 
 
-from .callgraph import get_call_graph, gather_subtree
+from .callgraph import (
+    get_call_graph,
+    collect_tree_rows as _collect_tree_rows,
+    same_function as _same_func,
+)
 from .demangle import demangle_name
 
 
@@ -151,96 +155,6 @@ def _run_in_background(title, fn):
     _FnTask(title, fn).start()
 
 
-def _collect_tree_rows(bv, root_func, is_caller, budget, needle=None):
-    """Walk the whole subtree (BN reads only) and return pre-order rows
-    ``(func, name, is_match, level, is_recursive)`` for a tree bounded by ``budget``.
-
-    With ``needle`` the tree is pruned to the paths leading to name matches
-    (``is_match`` marks them) and ``found`` is False when nothing matches. With
-    ``needle=None`` the full reachable tree is returned (``found`` always True).
-    ``is_recursive`` marks a node that repeats an ancestor on its path (a cycle
-    leaf, e.g. A -> B -> A). Touches only Binary Ninja reads, so it is safe to run
-    off the main thread.
-    """
-    try:
-        # max_nodes=None (unbounded) on purpose: the walk must visit the *entire*
-        # subtree so search finds every match and every ancestor path to it. `budget`
-        # is only a cap on how many rows we later emit (the DFS below), not on the walk
-        # — capping the walk here (e.g. at SEARCH_TREE_NODES) would silently drop
-        # matches that live beyond the cap in a large subtree.
-        edges, _ = gather_subtree(root_func, is_caller, 10 ** 9, None)
-    except Exception:
-        edges = []
-
-    funcs = {root_func.start: root_func}
-    adj = {}
-    radj = {}
-    for parent, child in edges:
-        funcs.setdefault(parent.start, parent)
-        funcs.setdefault(child.start, child)
-        adj.setdefault(parent.start, []).append(child)
-        radj.setdefault(child.start, []).append(parent.start)
-
-    names = {}
-    for addr, fn in funcs.items():
-        try:
-            names[addr] = demangle_name(bv, fn.name) or fn.name or f"sub_{addr:x}"
-        except Exception:
-            names[addr] = getattr(fn, "name", "") or f"sub_{addr:x}"
-
-    if needle is None:
-        keep = None  # keep everything (full "expand all" tree)
-        matches = set()
-    else:
-        matches = {addr for addr, name in names.items() if needle in name.lower()}
-        if not matches:
-            return [], False
-        # keep = matches plus every ancestor that can reach one (reverse BFS).
-        keep = set(matches)
-        stack = list(matches)
-        while stack:
-            for parent_addr in radj.get(stack.pop(), ()):
-                if parent_addr not in keep:
-                    keep.add(parent_addr)
-                    stack.append(parent_addr)
-
-    # Iterative pre-order DFS over kept nodes (iterative to avoid deep recursion),
-    # with a per-branch cycle guard.
-    rows = []
-    remaining = budget
-    path_set = {root_func.start}
-    dfs = [[iter(adj.get(root_func.start, ())), root_func.start]]
-    while dfs and remaining > 0:
-        it, node_addr = dfs[-1]
-        child = None
-        for candidate in it:
-            if keep is None or candidate.start in keep:
-                child = candidate
-                break
-        if child is None:
-            dfs.pop()
-            path_set.discard(node_addr)
-            continue
-        is_recursive = child.start in path_set
-        rows.append(
-            (
-                child,
-                names.get(child.start, ""),
-                child.start in matches,
-                len(dfs),
-                is_recursive,
-            )
-        )
-        remaining -= 1
-        # For a search, each branch ends at the matched function: don't descend past
-        # a match. (needle is None => the full "expand all" tree, always descend.)
-        ends_here = needle is not None and child.start in matches
-        if not ends_here and not is_recursive:
-            path_set.add(child.start)
-            dfs.append([iter(adj.get(child.start, ())), child.start])
-    return rows, True
-
-
 class CalltreeWidget(QWidget):
     """One call-tree tab: the current-function label plus the incoming and
     outgoing call trees. ``sidebar`` owns this widget and is passed down so tree
@@ -339,6 +253,7 @@ class CurrentFunctionNameLayout(QHBoxLayout):
         super().__init__()
         self.sidebar = sidebar
         self.binary_view = None
+        self.cur_func = None
         # A read-only line edit that stretches to fill the row (buttons stay right-
         # aligned); long names show from the start and expose the full text as a tooltip.
         self.cur_func_text = _FuncNameLineEdit()
@@ -389,12 +304,15 @@ class CurrentFunctionNameLayout(QHBoxLayout):
         self.addWidget(self.pin_button)
         self.addWidget(self.close_button)
 
-    # TODO: really should check the address as well as name; matching on name alone can fail.
     def _lookup_func(self):
+        if self.cur_func is not None:
+            return self.cur_func
         if self.binary_view is None:
             return None
 
         text = self.cur_func_text.text()
+        if not text or text == "None":
+            return None
 
         # Fast path: exact (raw) symbol match.
         try:
@@ -421,13 +339,17 @@ class CurrentFunctionNameLayout(QHBoxLayout):
         actually move the view; otherwise the flag would dangle (no location change
         to consume it) and swallow the next real navigation."""
         func = self._lookup_func()
-        if func is None:
+        if func is None or self.binary_view is None:
             return
+        will_move = False
         if self.sidebar is not None:
             prev = self.sidebar.prev_location
             if prev is None or prev[0] != func.start:
+                will_move = True
                 self.sidebar.skip_next_update = True
-        self.binary_view.navigate(self.binary_view.view, func.start)
+        navigated = self.binary_view.navigate(self.binary_view.view, func.start)
+        if will_move and navigated is False and self.sidebar is not None:
+            self.sidebar.skip_next_update = False
 
     def goto_func(self, event):
         """Double click: navigate the main view to the function and re-root the
@@ -435,7 +357,7 @@ class CurrentFunctionNameLayout(QHBoxLayout):
         double click target the same address, so the double click's navigate may be
         a no-op that fires no location change."""
         func = self._lookup_func()
-        if func is None:
+        if func is None or self.binary_view is None:
             return
         if self.sidebar is not None:
             self.sidebar.set_current_function(func)
@@ -579,6 +501,8 @@ class CallTreeLayout(QVBoxLayout):
         self.binary_view = None
         self._node_count = 0
         self._expanding = False
+        self._expanding_func = None
+        self._expand_token = 0
         self._search_active = False
         self._search_token = 0
         self._search_text = ""
@@ -643,6 +567,9 @@ class CallTreeLayout(QVBoxLayout):
             return
         if self.cur_func is None or self.binary_view is None:
             return
+        self._expand_token += 1
+        self._expanding = False
+        self._expanding_func = None
         self._search_active = True
         self._search_text = text
         self._search_token += 1
@@ -781,47 +708,61 @@ class CallTreeLayout(QVBoxLayout):
         """Show the entire reachable call subtree (ignoring the depth setting and the
         auto-expand cap), bounded by EXPAND_ALL_NODES. The heavy walk runs on a
         background thread; the tree is built on the main thread when it finishes."""
-        if self._expanding or self.cur_func is None or self.binary_view is None:
+        if self.cur_func is None or self.binary_view is None:
             return
+        if self._expanding and _same_func(self._expanding_func, self.cur_func):
+            return
+        if hasattr(self, "util") and self.util.func_filter.text():
+            self.util.func_filter.blockSignals(True)
+            self.util.func_filter.clear()
+            self.util.func_filter.blockSignals(False)
         self._search_active = False  # + overrides a shown search result
         self._search_token += 1
+        self._expand_token += 1
+        token = self._expand_token
         self._expanding = True
+        self._expanding_func = self.cur_func
         self._show_info("Loading…")  # feedback while the full (big) tree walk runs
         target, is_caller, bv = self.cur_func, self.is_caller, self.binary_view
 
         def work():
             rows, _ = _collect_tree_rows(bv, target, is_caller, EXPAND_ALL_NODES, None)
-            execute_on_main_thread(lambda: self._on_full_tree(target, rows))
+            execute_on_main_thread(lambda: self._on_full_tree(token, bv, target, rows))
 
         _run_in_background("Calltree: expanding call tree", work)
 
-    def _on_full_tree(self, target, rows):
+    def _on_full_tree(self, token, bv, target, rows):
+        if token != self._expand_token:
+            return
+        self._expanding = False
+        self._expanding_func = None
+        # Discard if the user navigated away or started a search meanwhile.
+        if (
+            self.binary_view != bv
+            or not _same_func(self.cur_func, target)
+            or self._search_active
+        ):
+            return
+        self._reset_model()
+        self._ensure_brushes()
+        root = self.model.invisibleRootItem()
+        if not rows:  # no callers / callees in this direction
+            self._append_info(root, "No functions")
+            return
+        parents = {0: root}
+        for func, name, _is_match, level, is_recursive in rows:
+            item = BNFuncItem(func, name, self._brush_for(func), level)
+            self._node_count += 1
+            if is_recursive:
+                item.setIcon(self._recursion_qicon)
+            parents.get(level - 1, root).appendRow(item)
+            parents[level] = item
+        self._suppress_fit = True
         try:
-            # Discard if the user navigated away or started a search meanwhile.
-            if self.cur_func is not target or self._search_active:
-                return
-            self._reset_model()
-            self._ensure_brushes()
-            root = self.model.invisibleRootItem()
-            if not rows:  # no callers / callees in this direction
-                self._append_info(root, "No functions")
-                return
-            parents = {0: root}
-            for func, name, _is_match, level, is_recursive in rows:
-                item = BNFuncItem(func, name, self._brush_for(func), level)
-                self._node_count += 1
-                if is_recursive:
-                    item.setIcon(self._recursion_qicon)
-                parents.get(level - 1, root).appendRow(item)
-                parents[level] = item
-            self._suppress_fit = True
-            try:
-                self.treeview.expandAll()
-            finally:
-                self._suppress_fit = False
-            self._fit_column()
+            self.treeview.expandAll()
         finally:
-            self._expanding = False
+            self._suppress_fit = False
+        self._fit_column()
 
     def collapse_all(self):
         self.treeview.collapseAll()
@@ -853,22 +794,36 @@ class CallTreeLayout(QVBoxLayout):
             caller, callee = parent_func, func
 
         for ref in caller.call_sites:
-            if callee.start in bv.get_callees(ref.address, ref.function):
+            arch = getattr(ref, "arch", None)
+            callees = (
+                bv.get_callees(ref.address, ref.function, arch)
+                if arch is not None
+                else bv.get_callees(ref.address, ref.function)
+            )
+            if callee.start in callees:
                 break
         else:
             # callee not found among the caller's call sites
             return
 
-        self._request_skip_update(True)
-        self.binary_view.navigate(self.binary_view.view, ref.address)
+        will_move = True
+        if self.sidebar is not None and self.sidebar.prev_location is not None:
+            will_move = self.sidebar.prev_location[0] != ref.address
+        if will_move:
+            self._request_skip_update(True)
+        navigated = bv.navigate(bv.view, ref.address)
+        if will_move and navigated is False:
+            self._request_skip_update(False)
 
     def goto_func(self, index):
         """Double click: navigate to the function start and let the Current tab
         re-root onto it."""
         item = self.model.itemFromIndex(self.proxy_model.mapToSource(index))
         func = getattr(item, "func", None)
-        if func is None:
+        if func is None or self.binary_view is None:
             return
+        if self.sidebar is not None:
+            self.sidebar.set_current_function(func)
         self._request_skip_update(False)
         self.binary_view.navigate(self.binary_view.view, func.start)
 
@@ -1149,22 +1104,16 @@ class CallTreeLayout(QVBoxLayout):
         if not force and not self.treeview.isVisible():
             return
 
+        same_func = _same_func(cur_func, self.cur_func)
+
         # A refresh for the *same* function (e.g. switching back to the Current tab, or
         # a re-navigation to the current address) must not discard an active search — the
         # rebuild would wipe _match_items and drop out of search mode, leaving the search
         # box text but a broken "no counter / can't step" state. Keep the results intact.
-        if cur_func is self.cur_func and self._search_active:
+        if same_func and self._search_active:
             return
 
-        # Switching to a different function resets the search box (without re-triggering
-        # its textChanged -> search-clear handler).
-        if cur_func is not self.cur_func and self.util.func_filter.text():
-            self.util.func_filter.blockSignals(True)
-            self.util.func_filter.clear()
-            self.util.func_filter.blockSignals(False)
-
-        self._search_active = False  # navigation always shows the normal call tree
-        self.clear()
+        self.clear(reset_func=not same_func)
         self.cur_func = cur_func
 
         if self.func_depth <= 0:
@@ -1191,8 +1140,20 @@ class CallTreeLayout(QVBoxLayout):
         max_nodes = Settings().get_integer("calltree.max_nodes") or AUTO_EXPAND_NODES
         self._auto_reveal(max_nodes)
 
-    def clear(self):
+    def clear(self, reset_func: bool = True):
         self._build_gen += 1
+        self._search_active = False
+        self._search_token += 1
+        self._expand_token += 1
+        self._expanding = False
+        self._expanding_func = None
+        if reset_func:
+            self.cur_func = None
+            if hasattr(self, "util") and self.util.func_filter.text():
+                self.util.func_filter.blockSignals(True)
+                self.util.func_filter.clear()
+                self.util.func_filter.blockSignals(False)
+        self.proxy_model.setFilterRegularExpression("")
         self.model.clear()
         self._node_count = 0
         self._match_items = []
