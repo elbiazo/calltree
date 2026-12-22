@@ -61,4 +61,9 @@ if(CALLTREE_PYTHON)
         COMMAND ${CALLTREE_PYTHON}
                 ${CMAKE_CURRENT_SOURCE_DIR}/python/test_demangle.py
     )
+    add_test(
+        NAME python_bug_regressions
+        COMMAND ${CALLTREE_PYTHON}
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_bug_regressions.py
+    )
 endif()
