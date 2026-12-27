@@ -1,4 +1,6 @@
 from collections import deque
+from threading import Event
+
 from PySide6.QtCore import QSortFilterProxyModel
 from PySide6.QtGui import (
     QStandardItemModel,
@@ -33,13 +35,15 @@ from binaryninja import (
     ThemeColor,
     BackgroundTaskThread,
     execute_on_main_thread,
+    log_error,
 )
 from binaryninja.enums import SymbolType
 from binaryninjaui import getThemeColor
 
 
-from .callgraph import get_call_graph, gather_subtree
+from .callgraph import describe_function, get_call_graph, gather_subtree
 from .demangle import demangle_name
+from .treewalk import prepare_tree
 
 
 # Lazy-loading safety caps. Rendering the whole call tree eagerly is exponential in
@@ -268,9 +272,7 @@ class CalltreeWidget(QWidget):
 class BNFuncItem(QStandardItem):
     """A tree row bound to a Binary Ninja ``Function``.
 
-    Built via :meth:`CallTreeLayout._make_item` so the (cached) demangled name and
-    theme brush are computed once by the caller rather than per item. ``level`` is
-    the 1-based tree depth (top-level rows are level 1); ``loaded`` tracks whether
+    ``level`` is the 1-based tree depth (top-level rows are level 1); ``loaded`` tracks whether
     the row's real children have been populated, and ``expandable`` whether it may
     have children at all (both drive lazy loading).
     """
@@ -288,7 +290,7 @@ class BNFuncItem(QStandardItem):
 
 class MoreItem(QStandardItem):
     """The clickable "… N more" overflow row under a node whose child count exceeds
-    ``MAX_CHILDREN_PER_NODE``. Clicking it loads all remaining children (see
+    ``MAX_CHILDREN_PER_NODE``. Clicking it loads the next page of children (see
     ``CallTreeLayout._load_more``)."""
 
     is_more = True
@@ -339,6 +341,7 @@ class CurrentFunctionNameLayout(QHBoxLayout):
         super().__init__()
         self.sidebar = sidebar
         self.binary_view = None
+        self.function = None
         # A read-only line edit that stretches to fill the row (buttons stay right-
         # aligned); long names show from the start and expose the full text as a tooltip.
         self.cur_func_text = _FuncNameLineEdit()
@@ -389,39 +392,13 @@ class CurrentFunctionNameLayout(QHBoxLayout):
         self.addWidget(self.pin_button)
         self.addWidget(self.close_button)
 
-    # TODO: really should check the address as well as name; matching on name alone can fail.
-    def _lookup_func(self):
-        if self.binary_view is None:
-            return None
-
-        text = self.cur_func_text.text()
-
-        # Fast path: exact (raw) symbol match.
-        try:
-            funcs = self.binary_view.get_functions_by_name(text)
-        except Exception:
-            funcs = []
-        if funcs:
-            return funcs[0]
-
-        # Fallback: the header shows demangled names, which may not be present as raw symbols.
-        for f in getattr(self.binary_view, "functions", ()):
-            try:
-                shown = demangle_name(self.binary_view, f.name) or f.name
-            except Exception:
-                shown = f.name
-            if shown == text:
-                return f
-
-        return None
-
     def preview_func(self, event):
         """Single click: navigate the main view to the function without re-rooting
         the Current tab. skip_next_update is only armed when the navigation will
         actually move the view; otherwise the flag would dangle (no location change
         to consume it) and swallow the next real navigation."""
-        func = self._lookup_func()
-        if func is None:
+        func = self.function
+        if func is None or self.binary_view is None:
             return
         if self.sidebar is not None:
             prev = self.sidebar.prev_location
@@ -434,8 +411,8 @@ class CurrentFunctionNameLayout(QHBoxLayout):
         Current tab onto it. The re-root is done explicitly because single and
         double click target the same address, so the double click's navigate may be
         a no-op that fires no location change."""
-        func = self._lookup_func()
-        if func is None:
+        func = self.function
+        if func is None or self.binary_view is None:
             return
         if self.sidebar is not None:
             self.sidebar.set_current_function(func)
@@ -588,12 +565,11 @@ class CallTreeLayout(QVBoxLayout):
         self._brush_func = None
         self._brush_import = None
         self._recursion_qicon = None
-        # Bumped whenever the model is cleared/rebuilt; a running _auto_reveal captures
-        # it and bails if it changes (the items it holds have been deleted underneath).
-        self._build_gen = 0
+        self._cancel = Event()
         self._content_width = 0  # widest laid-out row (see _fit_column)
 
         self.treeview = _CalltreeTreeView()
+        self.treeview.destroyed.connect(lambda: self._cancel.set())
         self.model = QStandardItemModel()
         self.proxy_model = QSortFilterProxyModel(self.treeview)
         self.proxy_model.setSourceModel(self.model)
@@ -761,7 +737,8 @@ class CallTreeLayout(QVBoxLayout):
         root.appendRow(item)
 
     def _reset_model(self):
-        self._build_gen += 1
+        self._cancel.set()
+        self._cancel = Event()
         self.proxy_model.setFilterRegularExpression("")
         self.model.clear()
         self._node_count = 0
@@ -879,10 +856,6 @@ class CallTreeLayout(QVBoxLayout):
         if self.sidebar is not None:
             self.sidebar.skip_next_update = value
 
-    def _direction(self) -> str:
-        """Graph traversal direction for this tree (incoming calls == callers)."""
-        return "callers" if self.is_caller else "callees"
-
     def _call_graph(self):
         """Return the shared CallGraph for the current view, or None if unavailable."""
         bv = self.binary_view
@@ -921,11 +894,6 @@ class CallTreeLayout(QVBoxLayout):
         is_func = getattr(symbol, "type", None) == SymbolType.FunctionSymbol
         return self._brush_func if is_func else self._brush_import
 
-    def _make_item(self, graph, func, level):
-        item = BNFuncItem(func, graph.display_name(func), self._brush_for(func), level)
-        self._node_count += 1
-        return item
-
     @staticmethod
     def _placeholder():
         # A dummy child so a row shows an expand arrow before its real children are
@@ -934,77 +902,117 @@ class CallTreeLayout(QVBoxLayout):
         item.setEditable(False)
         return item
 
-    def _has_neighbors(self, graph, func):
-        direction = self._direction()
-        # Prefer the graph when this node's neighbors are already known, to avoid a
-        # Binary Ninja read (notably after a background expand-all pre-fills them).
-        if graph is not None and graph.is_expanded(func, direction):
-            return any(n is not None for n in graph.neighbors(func, direction))
-        try:
-            neighbors = func.callers if self.is_caller else func.callees
-        except Exception:
-            return False
-        return any(n is not None for n in neighbors)
+    def _submit(self, title, prepare, apply, debounce=False):
+        """Keep worker and queued UI callbacks tied to the model they started on."""
+        cancel, bv = self._cancel, self.binary_view
 
-    def _add_children(
-        self,
-        graph,
-        parent_item,
-        parent_func,
-        parent_level,
-        path,
-        start=0,
-        limit=MAX_CHILDREN_PER_NODE,
-    ):
-        """Add ``parent_func``'s direct neighbors under ``parent_item`` (one level).
+        def deliver(result):
+            if not cancel.is_set() and self.binary_view is bv:
+                apply(result)
 
-        A child that can be expanded further gets a placeholder child so its expand
-        arrow appears (regardless of ``func_depth`` — the depth cap only bounds
-        *auto*-expansion, so the user can always drill one level deeper). A child that
-        repeats an ancestor (cycle, e.g. A -> B -> A) is a leaf marked with the
-        recursion icon. ``start``/``limit`` page the neighbor list (``limit=None`` loads
-        all remaining); when more remain a clickable "… N more" row is appended (see
-        _load_more).
-        """
-        self._ensure_brushes()
-        graph.expand(parent_func, direction=self._direction(), max_depth=1)
-        neighbors = [
-            n for n in graph.neighbors(parent_func, self._direction()) if n is not None
-        ]
-        child_level = parent_level + 1
-        end = len(neighbors) if limit is None else start + limit
-        for neighbor in neighbors[start:end]:
-            item = self._make_item(graph, neighbor, child_level)
-            parent_item.appendRow(item)
-            if neighbor.start in path:
-                # Recursive call back to an ancestor: leaf marked with the icon.
-                item.setIcon(self._recursion_qicon)
-            elif self._has_neighbors(graph, neighbor):
-                item.appendRow(self._placeholder())
-                item.expandable = True
-        remaining = len(neighbors) - end
-        if remaining > 0:
-            parent_item.appendRow(
-                MoreItem(remaining, parent_item, parent_func, parent_level, path, end)
+        def work():
+            try:
+                result = prepare(cancel.is_set)
+            except Exception as exc:
+                log_error(f"{title}: {exc}")
+                result = None
+            if not cancel.is_set():
+                execute_on_main_thread(lambda: deliver(result))
+
+        def start():
+            if not cancel.is_set() and self.binary_view is bv:
+                _run_in_background(title, work)
+
+        if debounce:
+            QTimer.singleShot(35, start)
+        else:
+            start()
+
+    def _request_page(self, parent, func, level, path, offset=0):
+        initial = parent is None
+        bv, is_caller = self.binary_view, self.is_caller
+        depth = self.func_depth if initial else 1
+        budget = MAX_CHILDREN_PER_NODE
+        if initial:
+            budget = Settings().get_integer("calltree.max_nodes") or AUTO_EXPAND_NODES
+            parent = self.model.invisibleRootItem()
+        self._append_info(parent, "Loading…")
+
+        def prepare(cancelled):
+            return prepare_tree(
+                func, is_caller, depth, budget, MAX_CHILDREN_PER_NODE,
+                lambda f: describe_function(bv, f), cancelled, path, offset,
             )
 
-    def _load_more(self, more_item):
-        """Replace a "… N more" row with all remaining children of its node."""
+        def apply(tree):
+            parent.removeRow(parent.rowCount() - 1)  # loading indicator
+            if tree is None:
+                self._append_info(parent, "Could not load calls")
+                return
+            self._render_page(parent, tree, level, path, offset)
+            if initial and not tree.children:
+                self._append_info(parent, "No functions")
+
+        self._submit("Calltree: loading calls", prepare, apply, debounce=initial)
+
+    def _render_page(self, parent, tree, level, path, offset):
+        """Apply only prepared rows. A partial page must not mark a node expanded."""
         graph = self._call_graph()
         if graph is None:
             return
-        parent_item = more_item.parent_item
-        parent_item.removeRow(more_item.row())
-        self._add_children(
-            graph,
-            parent_item,
-            more_item.parent_func,
-            more_item.parent_level,
-            more_item.path,
-            start=more_item.shown,
-            limit=None,
-        )
+        graph.apply_dirty()
+        graph.add_function(tree.func, tree.data)
+        self._ensure_brushes()
+        pending = deque([(parent, tree, level, path, offset)])
+        loaded = []
+        while pending:
+            parent, branch, level, path, start = pending.popleft()
+            edges = []
+            expanded = set()
+            for child in branch.children:
+                addr = graph.add_function(child.func, child.data)
+                edges.append((branch.func, child.func))
+                name = child.data["demangled"] or child.data["name"] or f"sub_{addr:x}"
+                is_func = child.data["symbol_type"] == SymbolType.FunctionSymbol
+                brush = self._brush_func if is_func else self._brush_import
+                item = BNFuncItem(child.func, name, brush, level + 1)
+                parent.appendRow(item)
+                self._node_count += 1
+                if child.recursive:
+                    item.setIcon(self._recursion_qicon)
+                elif child.children is None:
+                    item.appendRow(self._placeholder())
+                    item.expandable = True
+                elif child.children:
+                    item.loaded = True
+                    loaded.append(item)
+                    pending.append((item, child, level + 1, path | {addr}, 0))
+                else:
+                    expanded.add(addr)
+            if branch.remaining:
+                parent.appendRow(MoreItem(
+                    branch.remaining, parent, branch.func, level, path,
+                    start + len(branch.children),
+                ))
+            elif not start:
+                expanded.add(branch.func.start)
+            graph.ingest_subtree(edges, expanded, self.is_caller)
+
+        self._suppress_fit = True
+        try:
+            for item in loaded:
+                self._expand_item(item)
+        finally:
+            self._suppress_fit = False
         self._fit_column()
+
+    def _load_more(self, more_item):
+        """Replace a "… N more" row with the next bounded page."""
+        parent_item = more_item.parent_item
+        func, level = more_item.parent_func, more_item.parent_level
+        path, offset = more_item.path, more_item.shown
+        parent_item.removeRow(more_item.row())
+        self._request_page(parent_item, func, level, path, offset)
 
     def collect_edges(self):
         """Directed ``(caller_func, callee_func)`` pairs for every function currently
@@ -1047,11 +1055,8 @@ class CallTreeLayout(QVBoxLayout):
         if not isinstance(item, BNFuncItem) or item.loaded or not item.expandable:
             return
         item.loaded = True
-        graph = self._call_graph()
-        if graph is None:
-            return
         item.removeRows(0, item.rowCount())  # drop the placeholder
-        self._add_children(graph, item, item.func, item.level, self._path_for(item))
+        self._request_page(item, item.func, item.level, self._path_for(item))
 
     def _on_item_expanded(self, proxy_index):
         item = self.model.itemFromIndex(self.proxy_model.mapToSource(proxy_index))
@@ -1083,64 +1088,6 @@ class CallTreeLayout(QVBoxLayout):
         source_index = self.model.indexFromItem(item)
         self.treeview.expand(self.proxy_model.mapFromSource(source_index))
 
-    def _auto_reveal(self, budget):
-        """Auto-expand the tree to ``func_depth`` levels on navigation.
-
-        Loading and expanding are two separate passes: expandable rows up to
-        ``func_depth`` are loaded first (breadth-first; ``budget`` is a safety cap for
-        pathologically dense graphs), then the loaded rows are expanded. Expanding
-        only after the model has stopped changing keeps earlier expansions from being
-        reset by later inserts. Auto-expansion stops at ``func_depth``; deeper rows
-        keep their expand arrow so the user can still drill down manually.
-
-        Guarded by ``_build_gen``: if a re-entrant navigation/search rebuilds the model
-        while this runs, the items held here are deleted, so the traversal aborts
-        rather than touching a freed C++ object.
-        """
-        gen = self._build_gen
-        # deque (O(1) popleft) not a list (O(n) pop(0)) so the BFS stays linear even
-        # for large auto-expand budgets (calltree.max_nodes in the thousands).
-        queue = deque(self.model.item(row) for row in range(self.model.rowCount()))
-        while queue and self._node_count < budget:
-            if self._build_gen != gen:
-                return  # model was rebuilt underneath us; our items are stale
-            item = queue.popleft()
-            try:
-                # Load a row's children only if the row is shallower than func_depth, so
-                # the deepest auto-created level is exactly func_depth (loading a level-N
-                # row creates level N+1). Deeper rows keep their arrow for manual expand.
-                if not isinstance(item, BNFuncItem) or item.level >= self.func_depth:
-                    continue
-                self._ensure_children(item)
-                queue.extend(item.child(row) for row in range(item.rowCount()))
-            except RuntimeError:
-                return  # a held item's C++ object was deleted; stop the stale walk
-        if self._build_gen != gen:
-            return
-        self._suppress_fit = True
-        try:
-            self._expand_loaded_rows()
-        finally:
-            self._suppress_fit = False
-        self._fit_column()
-
-    def _expand_loaded_rows(self):
-        # View-only pass: expand every row whose real children are loaded. Rows that
-        # still hold a placeholder (unloaded) stay collapsed, so no blank rows show.
-        gen = self._build_gen
-        stack = [self.model.item(row) for row in range(self.model.rowCount())]
-        while stack:
-            if self._build_gen != gen:
-                return
-            item = stack.pop()
-            try:
-                if not isinstance(item, BNFuncItem) or not item.loaded:
-                    continue
-                self._expand_item(item)
-                stack.extend(item.child(row) for row in range(item.rowCount()))
-            except RuntimeError:
-                return
-
     def update_widget(self, cur_func: Function, force: bool = False):
         # `force` bypasses the visibility short-circuit so callers that build a
         # one-time snapshot (e.g. pinning a tab, whose widget is not visible yet)
@@ -1163,7 +1110,6 @@ class CallTreeLayout(QVBoxLayout):
             self.util.func_filter.clear()
             self.util.func_filter.blockSignals(False)
 
-        self._search_active = False  # navigation always shows the normal call tree
         self.clear()
         self.cur_func = cur_func
 
@@ -1172,33 +1118,20 @@ class CallTreeLayout(QVBoxLayout):
             self._append_info(self.model.invisibleRootItem(), "Depth is 0")
             return
 
-        graph = self._call_graph()
-        if graph is None:
+        if self.binary_view is None:
             return
 
         # Refresh cached theme brushes so runtime theme changes are picked up.
         self._brush_func = QBrush(getThemeColor(ThemeColor.CodeSymbolColor))
         self._brush_import = QBrush(getThemeColor(ThemeColor.ImportColor))
 
-        # Build only the first level; deeper levels load lazily as rows are expanded.
-        graph.expand(cur_func, direction=self._direction(), max_depth=1)
-        root = self.model.invisibleRootItem()
-        self._add_children(graph, root, cur_func, 0, {cur_func.start})
-        if root.rowCount() == 0:  # no callers / callees in this direction
-            self._append_info(root, "No functions")
-            return
-        # Node cap is a user setting; fall back to the constant if unset/zero.
-        max_nodes = Settings().get_integer("calltree.max_nodes") or AUTO_EXPAND_NODES
-        self._auto_reveal(max_nodes)
+        self._request_page(None, cur_func, 0, {cur_func.start})
 
     def clear(self):
-        self._build_gen += 1
-        self.model.clear()
-        self._node_count = 0
-        self._match_items = []
-        self._match_index = -1
-        self._update_match_counter()
-        self.set_label(self.label_name)
+        self._search_active = False
+        self._search_token += 1
+        self.cur_func = None
+        self._reset_model()
 
     def set_label(self, label_name):
         self.model.setHorizontalHeaderLabels([label_name])
