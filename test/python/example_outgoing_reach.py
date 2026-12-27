@@ -16,7 +16,7 @@ So targets like `_chain_c` or `_diamond_bottom` are **not** direct callees of
 This script reports both the direct-callee check and the reachability check, and
 prints the shortest path that reaches the target.
 
-Run headless (needs a Binary Ninja license + networkx):
+Run headless (needs a Binary Ninja license with headless support):
 
     python3 test/python/example_outgoing_reach.py test/build/calltree_sample
     python3 test/python/example_outgoing_reach.py --target _diamond_bottom \

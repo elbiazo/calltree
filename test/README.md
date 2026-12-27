@@ -64,17 +64,18 @@ CTest registers each documented case (`leaf`, `callers_chain`, `diamond_paths`,
 ### `standalone_smoke.py` — no Binary Ninja needed
 
 Rebuilds the same call graph with stub `Function`/`BinaryView` objects and
-exercises the entire `CallGraph` API (only `networkx` is required):
+exercises the `CallGraph` API using only the standard library. The flags below
+isolate Python from user configuration and installed site packages:
 
 ```bash
-python3 test/python/standalone_smoke.py
+python3 -I -S test/python/standalone_smoke.py
 ```
 
 ### `test_callgraph_api.py` — against the real binary
 
 Loads `calltree_sample` in Binary Ninja and asserts the extracted graph matches
-the documented structure. Needs a Binary Ninja commercial license (headless) and
-`networkx` installed in Binary Ninja's Python.
+the documented structure. Use an interpreter with the Binary Ninja API and a
+license that supports headless analysis.
 
 ```bash
 # Headless:
