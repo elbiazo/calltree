@@ -1,5 +1,6 @@
 from collections import deque
 from threading import Event
+from time import monotonic
 
 from PySide6.QtCore import QSortFilterProxyModel
 from PySide6.QtGui import (
@@ -41,9 +42,9 @@ from binaryninja.enums import SymbolType
 from binaryninjaui import getThemeColor
 
 
-from .callgraph import describe_function, get_call_graph, gather_subtree
+from .callgraph import describe_function, get_call_graph
 from .demangle import demangle_name
-from .treewalk import prepare_tree
+from .treewalk import collect_rows, prepare_tree
 
 
 # Lazy-loading safety caps. Rendering the whole call tree eagerly is exponential in
@@ -53,6 +54,8 @@ MAX_CHILDREN_PER_NODE = 500  # children shown under one node before a "… N mor
 AUTO_EXPAND_NODES = 3000  # safety cap on rows auto-expanded (to func_depth) on navigation
 EXPAND_ALL_NODES = 5000  # rows revealed by the expand-all (+) button
 SEARCH_TREE_NODES = 20000  # render safety cap on the pruned search-result call tree
+RENDER_BATCH_SIZE = 128
+RENDER_SLICE = 0.008  # seconds before yielding to Qt
 
 
 def _pm_icon(color: QColor, plus: bool, size: int = 16) -> QIcon:
@@ -153,96 +156,6 @@ class _FnTask(BackgroundTaskThread):
 
 def _run_in_background(title, fn):
     _FnTask(title, fn).start()
-
-
-def _collect_tree_rows(bv, root_func, is_caller, budget, needle=None):
-    """Walk the whole subtree (BN reads only) and return pre-order rows
-    ``(func, name, is_match, level, is_recursive)`` for a tree bounded by ``budget``.
-
-    With ``needle`` the tree is pruned to the paths leading to name matches
-    (``is_match`` marks them) and ``found`` is False when nothing matches. With
-    ``needle=None`` the full reachable tree is returned (``found`` always True).
-    ``is_recursive`` marks a node that repeats an ancestor on its path (a cycle
-    leaf, e.g. A -> B -> A). Touches only Binary Ninja reads, so it is safe to run
-    off the main thread.
-    """
-    try:
-        # max_nodes=None (unbounded) on purpose: the walk must visit the *entire*
-        # subtree so search finds every match and every ancestor path to it. `budget`
-        # is only a cap on how many rows we later emit (the DFS below), not on the walk
-        # — capping the walk here (e.g. at SEARCH_TREE_NODES) would silently drop
-        # matches that live beyond the cap in a large subtree.
-        edges, _ = gather_subtree(root_func, is_caller, 10 ** 9, None)
-    except Exception:
-        edges = []
-
-    funcs = {root_func.start: root_func}
-    adj = {}
-    radj = {}
-    for parent, child in edges:
-        funcs.setdefault(parent.start, parent)
-        funcs.setdefault(child.start, child)
-        adj.setdefault(parent.start, []).append(child)
-        radj.setdefault(child.start, []).append(parent.start)
-
-    names = {}
-    for addr, fn in funcs.items():
-        try:
-            names[addr] = demangle_name(bv, fn.name) or fn.name or f"sub_{addr:x}"
-        except Exception:
-            names[addr] = getattr(fn, "name", "") or f"sub_{addr:x}"
-
-    if needle is None:
-        keep = None  # keep everything (full "expand all" tree)
-        matches = set()
-    else:
-        matches = {addr for addr, name in names.items() if needle in name.lower()}
-        if not matches:
-            return [], False
-        # keep = matches plus every ancestor that can reach one (reverse BFS).
-        keep = set(matches)
-        stack = list(matches)
-        while stack:
-            for parent_addr in radj.get(stack.pop(), ()):
-                if parent_addr not in keep:
-                    keep.add(parent_addr)
-                    stack.append(parent_addr)
-
-    # Iterative pre-order DFS over kept nodes (iterative to avoid deep recursion),
-    # with a per-branch cycle guard.
-    rows = []
-    remaining = budget
-    path_set = {root_func.start}
-    dfs = [[iter(adj.get(root_func.start, ())), root_func.start]]
-    while dfs and remaining > 0:
-        it, node_addr = dfs[-1]
-        child = None
-        for candidate in it:
-            if keep is None or candidate.start in keep:
-                child = candidate
-                break
-        if child is None:
-            dfs.pop()
-            path_set.discard(node_addr)
-            continue
-        is_recursive = child.start in path_set
-        rows.append(
-            (
-                child,
-                names.get(child.start, ""),
-                child.start in matches,
-                len(dfs),
-                is_recursive,
-            )
-        )
-        remaining -= 1
-        # For a search, each branch ends at the matched function: don't descend past
-        # a match. (needle is None => the full "expand all" tree, always descend.)
-        ends_here = needle is not None and child.start in matches
-        if not ends_here and not is_recursive:
-            path_set.add(child.start)
-            dfs.append([iter(adj.get(child.start, ())), child.start])
-    return rows, True
 
 
 class CalltreeWidget(QWidget):
@@ -554,12 +467,9 @@ class CallTreeLayout(QVBoxLayout):
         self.func_depth = depth
         self.cur_func = None
         self.binary_view = None
-        self._node_count = 0
         self._expanding = False
         self._search_active = False
-        self._search_token = 0
-        self._search_text = ""
-        self._suppress_fit = False
+        self._auto_expanding = False
         self._match_items = []
         self._match_index = -1
         self._brush_func = None
@@ -575,14 +485,11 @@ class CallTreeLayout(QVBoxLayout):
         self.proxy_model.setSourceModel(self.model)
         self.treeview.setModel(self.proxy_model)
         self.treeview.setExpandsOnDoubleClick(False)
-        # Allow horizontal scrolling to the full width: an Interactive column that we
-        # size explicitly (see _fit_column). ResizeToContents only measures up to
-        # `resizeContentsPrecision` rows, so deep/wide rows past that were cut off;
-        # a high precision + an explicit resize after each build measures them all.
+        self.treeview.setUniformRowHeights(True)
+        # Track width as we insert rows rather than re-measuring the entire tree.
         header = self.treeview.header()
         header.setStretchLastSection(False)
         header.setSectionResizeMode(QHeaderView.Interactive)
-        header.setResizeContentsPrecision(50000)
         self.treeview.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.treeview.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.treeview.setTextElideMode(Qt.ElideNone)
@@ -596,7 +503,7 @@ class CallTreeLayout(QVBoxLayout):
         # Lazily populate a row's children the first time it is expanded.
         self.treeview.expanded.connect(self._on_item_expanded)
         # Keep the column spanning the viewport as the pane is resized.
-        self.treeview._on_resize = self._on_viewport_resized
+        self.treeview._on_resize = self._fit_column
 
         self.set_label(self.label_name)
         self.header = CallTreeHeaderLayout(self, self.label_name)
@@ -620,53 +527,53 @@ class CallTreeLayout(QVBoxLayout):
         if self.cur_func is None or self.binary_view is None:
             return
         self._search_active = True
-        self._search_text = text
-        self._search_token += 1
-        token = self._search_token
-        target, is_caller, bv = self.cur_func, self.is_caller, self.binary_view
-        needle = text.lower()
         self._show_info("Searching all calls…")
+        self._request_rows(text.lower())
 
-        def work():
-            rows, found = _collect_tree_rows(
-                bv, target, is_caller, SEARCH_TREE_NODES, needle
+    def _request_rows(self, needle=None):
+        target, is_caller, bv = self.cur_func, self.is_caller, self.binary_view
+        budget = SEARCH_TREE_NODES if needle is not None else EXPAND_ALL_NODES
+        title = "Calltree: searching all calls" if needle else "Calltree: expanding call tree"
+
+        def get_name(func):
+            raw = func.name or f"sub_{func.start:x}"
+            try:
+                return demangle_name(bv, raw) or raw
+            except Exception:
+                return raw
+
+        def prepare(cancelled):
+            return collect_rows(target, is_caller, budget, get_name, cancelled, needle)
+
+        def apply(rows):
+            self._reset_model()
+            if rows is None:
+                self._append_info(self.model.invisibleRootItem(), "Could not load calls")
+            elif not rows:
+                text = "No matches" if self._search_active else "No functions"
+                self._append_info(self.model.invisibleRootItem(), text)
+            else:
+                self._ensure_brushes()
+                self._render_batch(self._insert_rows(rows), self._cancel)
+
+        self._submit(title, prepare, apply)
+
+    def _insert_rows(self, rows):
+        parents = {0: self.model.invisibleRootItem()}
+        loaded = []
+        for row in rows:
+            parent = parents[row.level - 1]
+            if row.level > 1 and not parent.loaded:
+                loaded.append(parent)
+                parent.loaded = True
+            parents[row.level] = self._append_function(
+                parent, row.func, row.name, row.symbol_type, row.level,
+                row.recursive, row.matched,
             )
-            execute_on_main_thread(lambda: self._on_search_tree(token, rows, found))
-
-        _run_in_background("Calltree: searching all calls", work)
-
-    def _on_search_tree(self, token, rows, found):
-        if token != self._search_token or not self._search_active:
-            return  # a newer search / navigation superseded this one
-        self._reset_model()
-        root = self.model.invisibleRootItem()
-        if not found or not rows:
-            self._append_info(root, "No matches")
-            self._update_match_counter()
-            return
-        self._ensure_brushes()
-        # Rebuild the pruned tree from the pre-order (func, name, is_match, level,
-        # is_recursive) rows, collecting the match rows (in reading order) for
-        # prev/next cycling.
-        parents = {0: root}
-        for func, name, is_match, level, is_recursive in rows:
-            item = BNFuncItem(func, name, self._brush_for(func), level)
-            self._node_count += 1
-            if is_recursive:
-                item.setIcon(self._recursion_qicon)
-            if is_match:
-                font = item.font()
-                font.setBold(True)
-                item.setFont(font)
-                self._match_items.append(item)
-            parents.get(level - 1, root).appendRow(item)
-            parents[level] = item
-        self._suppress_fit = True
-        try:
-            self.treeview.expandAll()
-        finally:
-            self._suppress_fit = False
-        self._fit_column()
+            yield
+        for item in loaded:
+            self._expand_item(item)
+            yield
         if self._match_items:  # auto-select the first match
             self._match_index = 0
             self._select_match()
@@ -692,13 +599,13 @@ class CallTreeLayout(QVBoxLayout):
         if not proxy_index.isValid():
             return
         self.treeview.setCurrentIndex(proxy_index)
-        # Defer the centering scroll: right after expandAll the view has not finished
+        # Defer the centering scroll: right after expansion the view has not finished
         # laying rows out, so an immediate scrollTo uses stale positions and the
         # match lands off-center. Running it on the next event-loop turn centers it.
         QTimer.singleShot(0, self._center_current_match)
 
     def _center_current_match(self):
-        if not (0 <= self._match_index < len(self._match_items)):
+        if self._cancel.is_set() or not (0 <= self._match_index < len(self._match_items)):
             return
         item = self._match_items[self._match_index]
         proxy_index = self.proxy_model.mapFromSource(self.model.indexFromItem(item))
@@ -739,9 +646,10 @@ class CallTreeLayout(QVBoxLayout):
     def _reset_model(self):
         self._cancel.set()
         self._cancel = Event()
+        self._expanding = False
         self.proxy_model.setFilterRegularExpression("")
         self.model.clear()
-        self._node_count = 0
+        self._content_width = 0
         self._match_items = []
         self._match_index = -1
         self._update_match_counter()
@@ -750,7 +658,6 @@ class CallTreeLayout(QVBoxLayout):
     def _exit_search(self):
         was_active = self._search_active
         self._search_active = False
-        self._search_token += 1  # invalidate any in-flight search
         if was_active and self.cur_func is not None:
             self.update_widget(self.cur_func, force=True)
 
@@ -761,44 +668,9 @@ class CallTreeLayout(QVBoxLayout):
         if self._expanding or self.cur_func is None or self.binary_view is None:
             return
         self._search_active = False  # + overrides a shown search result
-        self._search_token += 1
-        self._expanding = True
         self._show_info("Loading…")  # feedback while the full (big) tree walk runs
-        target, is_caller, bv = self.cur_func, self.is_caller, self.binary_view
-
-        def work():
-            rows, _ = _collect_tree_rows(bv, target, is_caller, EXPAND_ALL_NODES, None)
-            execute_on_main_thread(lambda: self._on_full_tree(target, rows))
-
-        _run_in_background("Calltree: expanding call tree", work)
-
-    def _on_full_tree(self, target, rows):
-        try:
-            # Discard if the user navigated away or started a search meanwhile.
-            if self.cur_func is not target or self._search_active:
-                return
-            self._reset_model()
-            self._ensure_brushes()
-            root = self.model.invisibleRootItem()
-            if not rows:  # no callers / callees in this direction
-                self._append_info(root, "No functions")
-                return
-            parents = {0: root}
-            for func, name, _is_match, level, is_recursive in rows:
-                item = BNFuncItem(func, name, self._brush_for(func), level)
-                self._node_count += 1
-                if is_recursive:
-                    item.setIcon(self._recursion_qicon)
-                parents.get(level - 1, root).appendRow(item)
-                parents[level] = item
-            self._suppress_fit = True
-            try:
-                self.treeview.expandAll()
-            finally:
-                self._suppress_fit = False
-            self._fit_column()
-        finally:
-            self._expanding = False
+        self._expanding = True
+        self._request_rows()
 
     def collapse_all(self):
         self.treeview.collapseAll()
@@ -809,7 +681,7 @@ class CallTreeLayout(QVBoxLayout):
         re-rooting the Current tab."""
         source_index = self.proxy_model.mapToSource(index)
         item = self.model.itemFromIndex(source_index)
-        if getattr(item, "is_more", False):  # "… N more" row: load the rest
+        if getattr(item, "is_more", False):
             self._load_more(item)
             return
         func = getattr(item, "func", None)
@@ -889,10 +761,45 @@ class CallTreeLayout(QVBoxLayout):
             color = self.treeview.palette().color(QPalette.WindowText)
             self._recursion_qicon = _recursion_icon(color)
 
-    def _brush_for(self, func):
-        symbol = getattr(func, "symbol", None)
-        is_func = getattr(symbol, "type", None) == SymbolType.FunctionSymbol
-        return self._brush_func if is_func else self._brush_import
+    def _append_row(self, parent, item, level):
+        parent.appendRow(item)
+        index = self.proxy_model.mapFromSource(self.model.indexFromItem(item))
+        width = self.treeview.sizeHintForIndex(index).width()
+        self._content_width = max(
+            self._content_width, width + level * self.treeview.indentation()
+        )
+
+    def _append_function(
+        self, parent, func, name, symbol_type, level, recursive, matched=False
+    ):
+        is_func = symbol_type == SymbolType.FunctionSymbol
+        brush = self._brush_func if is_func else self._brush_import
+        item = BNFuncItem(func, name, brush, level)
+        if recursive:
+            item.setIcon(self._recursion_qicon)
+        if matched:
+            font = item.font()
+            font.setBold(True)
+            item.setFont(font)
+            self._match_items.append(item)
+        self._append_row(parent, item, level)
+        return item
+
+    def _render_batch(self, steps, cancel):
+        """Yield between small batches, including during the expansion pass."""
+        deadline = monotonic() + RENDER_SLICE
+        try:
+            for _ in range(RENDER_BATCH_SIZE):
+                if cancel.is_set():
+                    return
+                next(steps)
+                if monotonic() >= deadline:
+                    break
+        except StopIteration:
+            if not cancel.is_set():
+                self._fit_column()
+            return
+        QTimer.singleShot(1, lambda: self._render_batch(steps, cancel))
 
     @staticmethod
     def _placeholder():
@@ -949,7 +856,8 @@ class CallTreeLayout(QVBoxLayout):
             if tree is None:
                 self._append_info(parent, "Could not load calls")
                 return
-            self._render_page(parent, tree, level, path, offset)
+            steps = self._render_page(parent, tree, level, path, offset)
+            self._render_batch(steps, self._cancel)
             if initial and not tree.children:
                 self._append_info(parent, "No functions")
 
@@ -973,38 +881,33 @@ class CallTreeLayout(QVBoxLayout):
                 addr = graph.add_function(child.func, child.data)
                 edges.append((branch.func, child.func))
                 name = child.data["demangled"] or child.data["name"] or f"sub_{addr:x}"
-                is_func = child.data["symbol_type"] == SymbolType.FunctionSymbol
-                brush = self._brush_func if is_func else self._brush_import
-                item = BNFuncItem(child.func, name, brush, level + 1)
-                parent.appendRow(item)
-                self._node_count += 1
-                if child.recursive:
-                    item.setIcon(self._recursion_qicon)
-                elif child.children is None:
+                item = self._append_function(
+                    parent, child.func, name, child.data["symbol_type"], level + 1,
+                    child.recursive,
+                )
+                if child.children is None and not child.recursive:
                     item.appendRow(self._placeholder())
                     item.expandable = True
                 elif child.children:
                     item.loaded = True
                     loaded.append(item)
                     pending.append((item, child, level + 1, path | {addr}, 0))
-                else:
+                elif not child.recursive:
                     expanded.add(addr)
+                yield
             if branch.remaining:
-                parent.appendRow(MoreItem(
+                more = MoreItem(
                     branch.remaining, parent, branch.func, level, path,
                     start + len(branch.children),
-                ))
+                )
+                self._append_row(parent, more, level + 1)
             elif not start:
                 expanded.add(branch.func.start)
             graph.ingest_subtree(edges, expanded, self.is_caller)
 
-        self._suppress_fit = True
-        try:
-            for item in loaded:
-                self._expand_item(item)
-        finally:
-            self._suppress_fit = False
-        self._fit_column()
+        for item in loaded:
+            self._expand_item(item)
+            yield
 
     def _load_more(self, more_item):
         """Replace a "… N more" row with the next bounded page."""
@@ -1059,34 +962,25 @@ class CallTreeLayout(QVBoxLayout):
         self._request_page(item, item.func, item.level, self._path_for(item))
 
     def _on_item_expanded(self, proxy_index):
+        if self._auto_expanding:
+            return
         item = self.model.itemFromIndex(self.proxy_model.mapToSource(proxy_index))
         self._ensure_children(item)
-        if not self._suppress_fit:
-            self._fit_column()
+        self._fit_column()
 
     def _fit_column(self):
-        # Size the (single) column to the widest laid-out row, but never below the
-        # viewport width, so the row / selection / header background fills the whole
-        # pane (uniform color, no dead white strip on the right) while long names still
-        # overflow into a horizontal scroll. Suppressed during bulk expansion so it
-        # runs once at the end (not per row).
-        self.treeview.resizeColumnToContents(0)
-        self._content_width = self.treeview.columnWidth(0)
-        self._apply_min_column_width()
-
-    def _apply_min_column_width(self):
         viewport_w = self.treeview.viewport().width()
         target = max(self._content_width, viewport_w)
         if self.treeview.columnWidth(0) != target:
             self.treeview.setColumnWidth(0, target)
 
-    def _on_viewport_resized(self):
-        # On pane resize just re-apply the min width (cheap; no content re-measure).
-        self._apply_min_column_width()
-
     def _expand_item(self, item):
         source_index = self.model.indexFromItem(item)
-        self.treeview.expand(self.proxy_model.mapFromSource(source_index))
+        self._auto_expanding = True
+        try:
+            self.treeview.expand(self.proxy_model.mapFromSource(source_index))
+        finally:
+            self._auto_expanding = False
 
     def update_widget(self, cur_func: Function, force: bool = False):
         # `force` bypasses the visibility short-circuit so callers that build a
@@ -1129,7 +1023,6 @@ class CallTreeLayout(QVBoxLayout):
 
     def clear(self):
         self._search_active = False
-        self._search_token += 1
         self.cur_func = None
         self._reset_model()
 
