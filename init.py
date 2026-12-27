@@ -1,4 +1,6 @@
 from pathlib import Path
+from threading import Event
+
 from binaryninjaui import (
     UIActionHandler,
     SidebarWidget,
@@ -141,6 +143,8 @@ class CalltreeSidebarWidget(SidebarWidget):
         # Set by a tree's click handler to skip re-rooting the Current tab on the
         # next view-location change (see notifyViewLocationChanged).
         self.skip_next_update = False
+        # A preview from either pane or a pinned tab can move the same view.
+        self.preview_cancel = Event()
 
         calltree_layout = QVBoxLayout()
 
@@ -273,6 +277,7 @@ class CalltreeSidebarWidget(SidebarWidget):
             self.current_calltree.out_calltree.update_widget(self.cur_func, force=True)
 
     def _on_tab_changed(self, index):
+        self.preview_cancel.set()
         if index == 0:
             self._refresh_current_tab()
 
@@ -304,6 +309,8 @@ class CalltreeSidebarWidget(SidebarWidget):
         self.current_calltree.out_calltree.clear()
 
     def notifyViewLocationChanged(self, view, location):
+        self.preview_cancel.set()
+
         def extract_location_info(location):
             # make a copy of location values so that they are retained after
             # location object is freed
@@ -351,6 +358,7 @@ class CalltreeSidebarWidget(SidebarWidget):
             return
 
         # only update if view has changed
+        self.preview_cancel.set()
         self._clear_current_function()
         old_binaryview = self.binary_view
         self.binary_view = new_binaryview

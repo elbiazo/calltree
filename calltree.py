@@ -314,6 +314,7 @@ class CurrentFunctionNameLayout(QHBoxLayout):
         if func is None or self.binary_view is None:
             return
         if self.sidebar is not None:
+            self.sidebar.preview_cancel.set()
             prev = self.sidebar.prev_location
             if prev is None or prev[0] != func.start:
                 self.sidebar.skip_next_update = True
@@ -328,6 +329,7 @@ class CurrentFunctionNameLayout(QHBoxLayout):
         if func is None or self.binary_view is None:
             return
         if self.sidebar is not None:
+            self.sidebar.preview_cancel.set()
             self.sidebar.set_current_function(func)
             self.sidebar.skip_next_update = False
         self.binary_view.navigate(self.binary_view.view, func.start)
@@ -409,7 +411,7 @@ class CallTreeHeaderLayout(QHBoxLayout):
 
         self.expand_all_button = QPushButton()
         self.expand_all_button.setIcon(_pm_icon(icon_color, plus=True))
-        self.expand_all_button.setToolTip("Expand the full call subtree")
+        self.expand_all_button.setToolTip(f"Expand up to {EXPAND_ALL_NODES:,} rows")
         self.expand_all_button.setFixedSize(btn_size)
         self.expand_all_button.clicked.connect(calltree.expand_all)
 
@@ -470,6 +472,9 @@ class CallTreeLayout(QVBoxLayout):
         self._expanding = False
         self._search_active = False
         self._auto_expanding = False
+        self._collapsed = False
+        if sidebar is None:
+            self.preview_cancel = Event()
         self._match_items = []
         self._match_index = -1
         self._brush_func = None
@@ -546,7 +551,8 @@ class CallTreeLayout(QVBoxLayout):
             return collect_rows(target, is_caller, budget, get_name, cancelled, needle)
 
         def apply(rows):
-            self._reset_model()
+            self.model.removeRow(0)  # loading indicator
+            self._expanding = False
             if rows is None:
                 self._append_info(self.model.invisibleRootItem(), "Could not load calls")
             elif not rows:
@@ -571,10 +577,10 @@ class CallTreeLayout(QVBoxLayout):
                 row.recursive, row.matched,
             )
             yield
-        for item in loaded:
-            self._expand_item(item)
-            yield
-        if self._match_items:  # auto-select the first match
+        yield from self._expand_loaded(loaded)
+        if self._collapsed:
+            self._update_match_counter()
+        elif self._match_items:  # auto-select the first match
             self._match_index = 0
             self._select_match()
 
@@ -587,7 +593,10 @@ class CallTreeLayout(QVBoxLayout):
     def _step_match(self, delta):
         if not self._match_items:
             return
-        self._match_index = (self._match_index + delta) % len(self._match_items)
+        if self._match_index < 0:
+            self._match_index = 0 if delta > 0 else len(self._match_items) - 1
+        else:
+            self._match_index = (self._match_index + delta) % len(self._match_items)
         self._select_match()
 
     def _select_match(self):
@@ -647,6 +656,7 @@ class CallTreeLayout(QVBoxLayout):
         self._cancel.set()
         self._cancel = Event()
         self._expanding = False
+        self._collapsed = False
         self.proxy_model.setFilterRegularExpression("")
         self.model.clear()
         self._content_width = 0
@@ -673,12 +683,15 @@ class CallTreeLayout(QVBoxLayout):
         self._request_rows()
 
     def collapse_all(self):
+        self._collapsed = True
         self.treeview.collapseAll()
         self._fit_column()
 
     def goto_first_func_use(self, index):
         """Single click: navigate to where the parent calls this function, without
         re-rooting the Current tab."""
+        owner = self.sidebar if self.sidebar is not None else self
+        owner.preview_cancel.set()
         source_index = self.proxy_model.mapToSource(index)
         item = self.model.itemFromIndex(source_index)
         if getattr(item, "is_more", False):
@@ -701,19 +714,34 @@ class CallTreeLayout(QVBoxLayout):
         else:
             caller, callee = parent_func, func
 
-        for ref in caller.call_sites:
-            if callee.start in bv.get_callees(ref.address, ref.function):
-                break
-        else:
-            # callee not found among the caller's call sites
-            return
+        preview_cancel = Event()
+        owner.preview_cancel = preview_cancel
 
-        self._request_skip_update(True)
-        self.binary_view.navigate(self.binary_view.view, ref.address)
+        def find_site(cancelled):
+            if preview_cancel.is_set() or cancelled():
+                return None
+            target = callee.start
+            for ref in caller.call_sites:
+                if preview_cancel.is_set() or cancelled():
+                    return None
+                if target in bv.get_callees(ref.address, ref.function):
+                    return ref.address
+            return None
+
+        def preview(address):
+            if address is None or preview_cancel.is_set():
+                return
+            prev = self.sidebar.prev_location if self.sidebar is not None else None
+            self._request_skip_update(prev is None or prev[0] != address)
+            bv.navigate(bv.view, address)
+
+        self._submit("Calltree: finding call site", find_site, preview)
 
     def goto_func(self, index):
         """Double click: navigate to the function start and let the Current tab
         re-root onto it."""
+        owner = self.sidebar if self.sidebar is not None else self
+        owner.preview_cancel.set()
         item = self.model.itemFromIndex(self.proxy_model.mapToSource(index))
         func = getattr(item, "func", None)
         if func is None:
@@ -905,9 +933,7 @@ class CallTreeLayout(QVBoxLayout):
                 expanded.add(branch.func.start)
             graph.ingest_subtree(edges, expanded, self.is_caller)
 
-        for item in loaded:
-            self._expand_item(item)
-            yield
+        yield from self._expand_loaded(loaded)
 
     def _load_more(self, more_item):
         """Replace a "… N more" row with the next bounded page."""
@@ -974,13 +1000,17 @@ class CallTreeLayout(QVBoxLayout):
         if self.treeview.columnWidth(0) != target:
             self.treeview.setColumnWidth(0, target)
 
-    def _expand_item(self, item):
-        source_index = self.model.indexFromItem(item)
-        self._auto_expanding = True
-        try:
-            self.treeview.expand(self.proxy_model.mapFromSource(source_index))
-        finally:
-            self._auto_expanding = False
+    def _expand_loaded(self, items):
+        for item in items:
+            if self._collapsed:
+                return
+            source_index = self.model.indexFromItem(item)
+            self._auto_expanding = True
+            try:
+                self.treeview.expand(self.proxy_model.mapFromSource(source_index))
+            finally:
+                self._auto_expanding = False
+            yield
 
     def update_widget(self, cur_func: Function, force: bool = False):
         # `force` bypasses the visibility short-circuit so callers that build a
