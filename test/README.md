@@ -14,8 +14,10 @@ test/
 ├── tests/                   # zero-dependency C++ unit tests (CTest)
 │   ├── test_framework.hpp
 │   └── test_call_graph.cpp
-└── python/                  # Python examples for the CallGraph API
+└── python/                  # Python examples and sidebar checks
     ├── standalone_smoke.py  # no Binary Ninja required
+    ├── test_treewalk.py     # worker algorithms, standard library only
+    ├── sidebar_smoke.py     # offscreen Qt sidebar
     └── test_callgraph_api.py# loads calltree_sample in Binary Ninja
 ```
 
@@ -112,3 +114,36 @@ both work.
 | `ping ⇄ pong`              | A→B→A cycle handling, mutual `reaches()`               |
 | `diamond_*`, `chain_*`     | `search()` (substring / regex)                         |
 | callers-direction BFS      | `bfs(direction="callers")` reaches `main`              |
+
+## Large call trees
+
+Run the worker tests with no site packages or Binary Ninja installation:
+
+```sh
+python3 -I -S test/python/test_treewalk.py
+```
+
+These are also registered as `python_treewalk` in CTest. They cover a wide
+caller list with a match beyond the display limit, cancellation during a
+walk, a deep cycle, and the difference between expanding and searching.
+
+For an end-to-end sidebar check, use a Python environment with PySide6 and
+the current checkout's plugin dependencies:
+
+```sh
+python3 test/python/sidebar_smoke.py
+```
+
+This uses real Qt widgets offscreen and instrumented stand-ins for Binary
+Ninja. It gives a function 50,000 callees and a 10-row navigation budget.
+It checks that only 10 children enter the graph initially, no name or
+neighbor reads run on the UI thread, the next page loads independently,
+and stale callbacks cannot overwrite a new selection. It also searches
+for the last callee, interrupts a large render, and checks that a pending
+call-site preview cannot override a double click. Collapsing a partially
+rendered search must leave the tree closed with usable match controls.
+
+In Binary Ninja, lower `Calltree`'s **Max Auto-Expand Nodes** to 10, navigate
+to a function with many callers, and open **… N more**. Switch functions
+during **+** or a search. The new function should stay selected even after
+the old worker finishes. Restore your previous setting afterward.
