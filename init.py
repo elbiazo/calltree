@@ -396,10 +396,7 @@ class CalltreeSidebarWidget(SidebarWidget):
         # objects, and don't re-arm — otherwise the completion event keeps firing.
         if not _widget_alive(self) or self.binary_view is not bv:
             return  # different view active now, or widget gone: ignore this completion
-        try:
-            cg = get_call_graph(bv)
-        except ImportError:
-            return  # networkx missing -> trees stay empty, nothing to refresh
+        cg = get_call_graph(bv)
         # Rebuild functions flagged dirty by the notification plus the current root
         # (whose direct calls may only be discovered as analysis finishes), then
         # re-render — without wiping the whole graph.

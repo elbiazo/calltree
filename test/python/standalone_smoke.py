@@ -5,7 +5,7 @@ This mirrors the fixture call graph defined in ``test/src/call_graph.cpp`` using
 lightweight stub objects that quack like Binary Ninja ``Function`` / ``BinaryView``
 objects. It exercises the whole ``CallGraph`` Python API (expand, queries, search,
 path-finding, traversal, export, caching, cycle-safety) so you can validate the
-graph logic anywhere ``networkx`` is installed.
+graph logic with just the Python standard library.
 
 Run directly::
 
@@ -181,7 +181,7 @@ def main():
     d = cg.to_dict()
     assert {n["name"] for n in d["nodes"]} >= {"main", "run_all", "leaf_add"}
     assert all("caller" in e and "callee" in e for e in d["edges"])
-    assert len(cg.to_edge_list()) == cg.to_networkx().number_of_edges()
+    assert cg.to_edge_list() == [(e["caller"], e["callee"]) for e in d["edges"]]
 
     # --- Caching ---
     assert get_call_graph(bv) is cg

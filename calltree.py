@@ -566,9 +566,6 @@ class _CalltreeTreeView(QTreeView):
 
 
 class CallTreeLayout(QVBoxLayout):
-    # Set once if networkx is unavailable, to avoid spamming the log on navigation.
-    _warned_missing_networkx = False
-
     def __init__(self, label_name: str, depth: int, is_caller: bool, sidebar=None):
         super().__init__()
         self.sidebar = sidebar
@@ -884,26 +881,9 @@ class CallTreeLayout(QVBoxLayout):
         return "callers" if self.is_caller else "callees"
 
     def _call_graph(self):
-        """Return the shared CallGraph for the current view, or None if unavailable."""
+        """Return the shared CallGraph when a view is active."""
         bv = self.binary_view
-        if bv is None:
-            return None
-        try:
-            return get_call_graph(bv)
-        except ImportError:
-            if not CallTreeLayout._warned_missing_networkx:
-                CallTreeLayout._warned_missing_networkx = True
-                try:
-                    import binaryninja
-
-                    binaryninja.log_error(
-                        "calltree: 'networkx' is not installed, call trees are "
-                        "disabled. Install it via the 'Install python3 module' "
-                        "command or 'pip install networkx'."
-                    )
-                except Exception:
-                    pass
-            return None
+        return get_call_graph(bv) if bv is not None else None
 
     # ------------------------------------------------------------------ #
     # Lazy tree building
