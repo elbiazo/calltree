@@ -71,6 +71,16 @@ isolate Python from user configuration and installed site packages:
 python3 -I -S test/python/standalone_smoke.py
 ```
 
+To test the installed package rather than loading `callgraph.py` directly:
+
+```sh
+uv run --locked python -I test/python/standalone_smoke.py --installed
+```
+
+The same command works from a separate uv project after `uv add /path/to/calltree`:
+use the absolute path to `standalone_smoke.py`. It prints the imported package
+location and runs the checks without loading the sidebar.
+
 ### `test_callgraph_api.py` — against the real binary
 
 Loads `calltree_sample` in Binary Ninja and asserts the extracted graph matches
@@ -80,6 +90,9 @@ license that supports headless analysis.
 ```bash
 # Headless:
 python3 test/python/test_callgraph_api.py test/build/calltree_sample
+
+# In the uv environment after the Binary Ninja API setup in the main README:
+uv run --locked python test/python/test_callgraph_api.py test/build/calltree_sample
 
 # Or, in the Binary Ninja GUI console after opening calltree_sample:
 exec(open("<path>/test/python/test_callgraph_api.py").read())

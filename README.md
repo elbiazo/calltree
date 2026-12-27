@@ -90,6 +90,49 @@ walk runs in the background.
 - Initial incoming/outgoing depth, max auto-expanded nodes, and pinned-tab name length
   are all configurable under the `Calltree` settings group.
 
+## Headless use with uv
+
+Add Calltree to an existing [uv](https://docs.astral.sh/uv/) project, or start
+one with `uv init --bare calltree-demo` and `cd calltree-demo`:
+
+```sh
+uv add "git+https://github.com/elbiazo/calltree.git"
+```
+
+For a local checkout, use `uv add --editable /path/to/calltree` instead. If
+you are working **inside** the Calltree repository, run `uv sync --locked`.
+
+Opening binaries requires a Binary Ninja installation and a license that
+supports headless analysis. Use a compatible Python version and architecture.
+Binary Ninja supplies its own `binaryninja` module; the Calltree package does
+not install it. Point `PYTHONPATH` at the directory containing the
+`binaryninja/` package. For example, on macOS:
+
+```sh
+export PYTHONPATH="/Applications/Binary Ninja.app/Contents/Resources/python${PYTHONPATH:+:$PYTHONPATH}"
+uv run python -c "import binaryninja as bn; from calltree import get_call_graph; print(bn.core_version())"
+```
+
+On Linux or Windows use the `python` directory in the Binary Ninja installation.
+If your environment already imports `binaryninja`, skip the `PYTHONPATH` step.
+No sidebar, GUI session, or MCP server is needed.
+
+Save this as `calls.py` and run `uv run python calls.py /path/to/binary`:
+
+```python
+import sys
+
+import binaryninja as bn
+from calltree import get_call_graph
+
+with bn.load(sys.argv[1]) as bv:
+    root = bv.get_function_at(bv.entry_point)
+    if root is None:
+        raise SystemExit("No function at the entry point")
+    cg = get_call_graph(bv).expand(root, direction="callees", max_depth=2)
+    print(root.name, "calls", [func.name for func in cg.callees(root)])
+```
+
 ## Python API
 
 Calltree uses a lightweight directed graph built with the Python standard
