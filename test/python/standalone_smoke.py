@@ -11,6 +11,10 @@ Run directly::
 
     python3 test/python/standalone_smoke.py
 
+Or test the installed package without falling back to the source file::
+
+    uv run --locked python -I test/python/standalone_smoke.py --installed
+
 or via CTest (registered automatically by test/CMakeLists.txt)::
 
     ctest -R python_standalone_smoke --output-on-failure
@@ -20,16 +24,19 @@ import importlib.util
 import os
 import sys
 
-# Locate callgraph.py at the repository root (two levels up from this file) and
-# import it directly, so we don't need Binary Ninja to have loaded the plugin.
-_HERE = os.path.dirname(os.path.abspath(__file__))
-_CALLGRAPH_PY = os.path.normpath(os.path.join(_HERE, "..", "..", "callgraph.py"))
+if "--installed" in sys.argv[1:]:
+    from calltree import CallGraph, get_call_graph
 
-_spec = importlib.util.spec_from_file_location("calltree_callgraph", _CALLGRAPH_PY)
-_mod = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_mod)
-CallGraph = _mod.CallGraph
-get_call_graph = _mod.get_call_graph
+    print("Testing installed package:", sys.modules["calltree"].__file__)
+    assert "calltree.ui" not in sys.modules
+else:
+    _HERE = os.path.dirname(os.path.abspath(__file__))
+    _CALLGRAPH_PY = os.path.normpath(os.path.join(_HERE, "..", "..", "callgraph.py"))
+    _spec = importlib.util.spec_from_file_location("calltree_callgraph", _CALLGRAPH_PY)
+    _mod = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
+    CallGraph = _mod.CallGraph
+    get_call_graph = _mod.get_call_graph
 
 
 class StubFunc:
