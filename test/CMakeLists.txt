@@ -61,4 +61,9 @@ if(CALLTREE_PYTHON)
         COMMAND ${CALLTREE_PYTHON}
                 ${CMAKE_CURRENT_SOURCE_DIR}/python/test_demangle.py
     )
+    add_test(
+        NAME python_treewalk
+        COMMAND ${CALLTREE_PYTHON} -I -S
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_treewalk.py
+    )
 endif()
