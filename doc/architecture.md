@@ -39,16 +39,16 @@ Design goals, in priority order:
 calltree/
 ├── __init__.py     Package entry. Exposes the headless API; loads the UI only
 │                   when Binary Ninja's UI is enabled.
-├── callgraph.py    UI-free call-graph core: `CallGraph` (networkx-backed),
+├── callgraph.py    UI-free call-graph core: `CallGraph` and `DiGraph`,
 │                   per-BinaryView cache, dirty tracking, worker-safe `gather_subtree`.
-├── calltree.py     Qt widgets: the per-tab layout, the two call trees, lazy
+├── ui.py           Qt widgets: the per-tab layout, the two call trees, lazy
 │                   loading, search, expand-all, and click/navigation behavior.
 ├── init.py         The sidebar widget: tabs (Current + pinned), view/analysis
 │                   callbacks, dirty-tracking notification, settings registration.
 ├── demangle.py     `demangle_name(bv, name)` — MS / GNUv3 demangling helper.
 ├── treewalk.py     Worker-side paging, subtree search, and bounded expansion.
 ├── plugin.json     Plugin metadata (version, min BN version, license).
-├── requirements.txt`networkx` dependency.
+├── pyproject.toml  Maps the plugin root to the installable `calltree` package.
 └── test/           Standalone tests (CMake C++ mirror + Python examples/smoke).
 ```
 
@@ -67,13 +67,13 @@ calltree/
         └───────────────┬──────────────────────────────┘
                         │ owns / drives
         ┌───────────────▼──────────────────────────────┐
-        │  calltree.py — CalltreeWidget / CallTreeLayout│
+        │  ui.py — CalltreeWidget / CallTreeLayout      │
         │   • QTreeView + QStandardItemModel + proxy    │
         │   • lazy loading, search, expand-all, clicks  │
         └───────────────┬──────────────────────────────┘
                         │ reads / grows
         ┌───────────────▼──────────────────────────────┐
-        │  callgraph.py — CallGraph (networkx.DiGraph)  │
+        │  callgraph.py — CallGraph + DiGraph           │
         │   • lazy expand + memo, per-BV cache          │
         │   • dirty tracking, query/search/path API     │
         └───────────────────────────────────────────────┘
@@ -81,13 +81,15 @@ calltree/
 
 `__init__.py` exposes `CallGraph` and `get_call_graph` **without** importing the
 UI, so `from calltree import get_call_graph` works headlessly. `init` (the UI) is
-imported only under `binaryninja.core_ui_enabled()`.
+imported only when Binary Ninja is present and `binaryninja.core_ui_enabled()`.
+The UI module is named `ui.py` so running Python from the repository root
+does not shadow the installed `calltree` package.
 
 ---
 
 ## 3. Data model — `CallGraph` (callgraph.py)
 
-`CallGraph` wraps a `networkx.DiGraph`:
+`CallGraph` wraps Calltree's standard-library `DiGraph`:
 
 - **Node** = a function **start address** (`int`) — stable and unique.
 - **Edge** = **caller → callee**. Therefore:
@@ -95,6 +97,15 @@ imported only under `binaryninja.core_ui_enabled()`.
   - `graph.predecessors(addr)` = **callers**.
 - **Node attributes:** `name` (raw), `demangled`, `symbol_type`, `func` (the live
   `binaryninja.Function`).
+
+The graph stores attributes once per address and indexes each edge in both
+directions. Dictionary keys preserve discovery order and collapse repeated calls.
+Removing a node visits only its incident edges. `subgraph()` copies node attributes
+and all edges between the selected addresses, including self-calls and back edges.
+
+Breadth-first discovery records parents for shortest paths and can stop at a
+target. Depth-first traversal and simple-path enumeration use explicit iterator
+stacks, so long chains do not depend on Python's recursion limit.
 
 Nodes accept a `Function`, an `int` address, or a `str` name anywhere a "node"
 argument is expected (`_resolve_addr`).
@@ -135,7 +146,7 @@ call from worker threads (used by the dirty-tracking notification).
 | Search     | `search` (substring/regex, demangled/raw), `find` |
 | Paths      | `reaches`, `shortest_path`, `all_paths` |
 | Traversal  | `bfs`, `dfs`, `subgraph` |
-| Export     | `to_networkx`, `to_dict`, `to_edge_list` |
+| Export     | `to_dict`, `to_edge_list` |
 | Lifecycle  | `clear`, `mark_dirty`, `apply_dirty`, `is_expanded` |
 
 Example (Binary Ninja console):
@@ -151,7 +162,7 @@ cg.shortest_path("main", "malloc")
 
 ---
 
-## 4. UI structure (calltree.py + init.py)
+## 4. UI structure (ui.py + init.py)
 
 ```
 CalltreeSidebarWidget (init.py)                 ← Binary Ninja SidebarWidget
@@ -159,12 +170,12 @@ CalltreeSidebarWidget (init.py)                 ← Binary Ninja SidebarWidget
     ├── "Current"  → CalltreeWidget             ← tracks the active function
     └── "<pinned>" → CalltreeWidget (snapshots) ← frozen at pin time
 
-CalltreeWidget (calltree.py)                    ← one tab
+CalltreeWidget (ui.py)                          ← one tab
 ├── CurrentFunctionNameLayout   [function name ······ [graph] | [pin] [close]]
 ├── CallTreeLayout  is_caller=True   ("Incoming Calls")
 └── CallTreeLayout  is_caller=False  ("Outgoing Calls")
 
-CallTreeLayout (calltree.py)                    ← one tree
+CallTreeLayout (ui.py)                          ← one tree
 ├── CallTreeHeaderLayout: [<direction> Calls ······ [depth] [+ expand] [− collapse]]
 ├── QTreeView ── QSortFilterProxyModel ── QStandardItemModel
 │     (header hidden — label is in the header row; content-sized column, no elision)
@@ -201,7 +212,7 @@ are the same height.
   `_ping → _pong → _ping`) is a non-expandable leaf marked with a QPainter-drawn
   circular-arrow icon (`_recursion_icon`, cached per layout as `_recursion_qicon`).
 - **Graph button** (on the current-function row, `_button_icon("graph")` in
-  calltree.py): `create_call_graph` builds a Binary Ninja `FlowGraph` of the functions
+  ui.py): `create_call_graph` builds a Binary Ninja `FlowGraph` of the functions
   currently shown in the active tab's two trees (color-coded, clickable) and opens it
   with `bv.show_graph_report`. Nodes/edges come from `CallTreeLayout.collect_edges`
   (see §9a).
@@ -216,7 +227,7 @@ not block the UI. The rules:
 1. **Binary Ninja reads** (`func.callees`, `func.callers`, `demangle_name`) may run
    on **any thread** — BN reads are safe, and these functions don't mutate shared
    state.
-2. **networkx and Qt are mutated on the MAIN thread ONLY.** Never touch the graph
+2. **The shared graph and Qt are mutated on the MAIN thread ONLY.** Never touch the graph
    or the item model from a worker.
 3. **Cross-thread hand-off** uses:
    - a thread-safe **dirty set** (`CallGraph.mark_dirty` under a lock), and
@@ -230,7 +241,7 @@ Helpers:
 - **`treewalk.collect_rows`** handles search and expand-all. Search indexes
   neighbors directly (rather than buffering a separate copy of the edges from
   `gather_subtree`), demangles + matches names, prunes, and returns **plain data**:
-  a pre-order list of `(func, name, is_match, level)`. It touches **no** networkx
+  a pre-order list of `(func, name, is_match, level)`. It touches **no** shared graph
   and **no** Qt, so it is safe off-thread. The main thread turns these rows into
   `BNFuncItem`s. Each `TreeRow` also carries the symbol type and recursion flag.
 
@@ -306,7 +317,7 @@ resuming a superseded iterator. The same mechanism covers search and expand-all.
 
 ---
 
-## 8. Search — pruned call tree (calltree.py)
+## 8. Search — pruned call tree (ui.py)
 
 Search is **explicit** (press Enter in the box), not per-keystroke, and it covers the
 **entire** subtree regardless of depth or node caps. Clearing the box — via its built-in
@@ -454,7 +465,7 @@ Registered under the `calltree` group:
 | `calltree.pin_name_len` | 10      | Max characters shown on a pinned tab label. |
 | `calltree.max_nodes`    | 3000    | Safety cap on rows auto-expanded (BFS) on navigation. `minValue` 10, `maxValue` 1,000,000. Read dynamically each navigation. |
 
-Code-level caps (module constants in calltree.py, promotable to settings):
+Code-level caps (module constants in ui.py, promotable to settings):
 
 | Constant                | Default | Meaning |
 |-------------------------|---------|---------|
@@ -513,7 +524,7 @@ expand_all → exit search → _request_rows:
   (`callgraph.py`) is UI-free and importable standalone (its demangle import falls
   back to identity). See `test/python/standalone_smoke.py` and
   `test/python/test_callgraph_api.py`, plus the CMake C++ mirror under `test/`.
-- **UI code** (`calltree.py`, `init.py`) imports Binary Ninja / `binaryninjaui` /
+- **UI code** (`ui.py`, `init.py`) imports Binary Ninja / `binaryninjaui` /
   PySide6 and cannot run outside Binary Ninja. It is validated statically with
   `python3 -m py_compile` and `pyflakes`. For automated checks,
   `test/python/sidebar_smoke.py` runs the actual Qt widgets offscreen with
@@ -531,7 +542,7 @@ expand_all → exit search → _request_rows:
   automatically available headlessly via `get_call_graph(bv)`.
 - **Adding a heavy UI action:** do the walk in a cancellable `treewalk` worker
   (BN reads → plain data), then build Qt on the main thread via
-  `execute_on_main_thread`. Never touch networkx/Qt off-thread.
+  `execute_on_main_thread`. Never mutate the shared graph or Qt off-thread.
 - **Changing caps:** the constants in §12 are safe to tune; `calltree.max_nodes` is
   already a live setting and a template for promoting the others.
 - **Whole-program work (search/export over everything):** `CallGraph.build_all()`

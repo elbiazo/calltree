@@ -66,21 +66,35 @@ CTest registers each documented case (`leaf`, `callers_chain`, `diamond_paths`,
 ### `standalone_smoke.py` — no Binary Ninja needed
 
 Rebuilds the same call graph with stub `Function`/`BinaryView` objects and
-exercises the entire `CallGraph` API (only `networkx` is required):
+exercises the `CallGraph` API using only the standard library. The flags below
+isolate Python from user configuration and installed site packages:
 
 ```bash
-python3 test/python/standalone_smoke.py
+python3 -I -S test/python/standalone_smoke.py
 ```
+
+To test the installed package rather than loading `callgraph.py` directly:
+
+```sh
+uv run --locked python -I test/python/standalone_smoke.py --installed
+```
+
+The same command works from a separate uv project after `uv add /path/to/calltree`:
+use the absolute path to `standalone_smoke.py`. It prints the imported package
+location and runs the checks without loading the sidebar.
 
 ### `test_callgraph_api.py` — against the real binary
 
 Loads `calltree_sample` in Binary Ninja and asserts the extracted graph matches
-the documented structure. Needs a Binary Ninja commercial license (headless) and
-`networkx` installed in Binary Ninja's Python.
+the documented structure. Use an interpreter with the Binary Ninja API and a
+license that supports headless analysis.
 
 ```bash
 # Headless:
 python3 test/python/test_callgraph_api.py test/build/calltree_sample
+
+# In the uv environment after the Binary Ninja API setup in the main README:
+uv run --locked python test/python/test_callgraph_api.py test/build/calltree_sample
 
 # Or, in the Binary Ninja GUI console after opening calltree_sample:
 exec(open("<path>/test/python/test_callgraph_api.py").read())

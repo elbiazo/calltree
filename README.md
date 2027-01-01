@@ -10,7 +10,7 @@ Generates calltree and callgraph for a function.
 
 ## Releases
 
-* 3.0 -- Graph-backed call data + Python API (`networkx`), optimization, better search, big-binary support, call-graph export, recursion markers, colored/clickable graph nodes.
+* 3.0 -- Graph-backed call data + Python API, optimization, better search, big-binary support, call-graph export, recursion markers, colored/clickable graph nodes.
 * 2.1 -- Bug Fix
 * 2.0 -- Multiview Support
 * 1.2 -- Bug Fixes
@@ -93,12 +93,56 @@ prepares rows.
 - Initial incoming/outgoing depth, max auto-expanded nodes, and pinned-tab name length
   are all configurable under the `Calltree` settings group.
 
+## Headless use with uv
+
+Add Calltree to an existing [uv](https://docs.astral.sh/uv/) project, or start
+one with `uv init --bare calltree-demo` and `cd calltree-demo`:
+
+```sh
+uv add "git+https://github.com/elbiazo/calltree.git"
+```
+
+For a local checkout, use `uv add --editable /path/to/calltree` instead. If
+you are working **inside** the Calltree repository, run `uv sync --locked`.
+
+Opening binaries requires a Binary Ninja installation and a license that
+supports headless analysis. Use a compatible Python version and architecture.
+Binary Ninja supplies its own `binaryninja` module; the Calltree package does
+not install it. Point `PYTHONPATH` at the directory containing the
+`binaryninja/` package. For example, on macOS:
+
+```sh
+export PYTHONPATH="/Applications/Binary Ninja.app/Contents/Resources/python${PYTHONPATH:+:$PYTHONPATH}"
+uv run python -c "import binaryninja as bn; from calltree import get_call_graph; print(bn.core_version())"
+```
+
+On Linux or Windows use the `python` directory in the Binary Ninja installation.
+If your environment already imports `binaryninja`, skip the `PYTHONPATH` step.
+No sidebar, GUI session, or MCP server is needed.
+
+Save this as `calls.py` and run `uv run python calls.py /path/to/binary`:
+
+```python
+import sys
+
+import binaryninja as bn
+from calltree import get_call_graph
+
+with bn.load(sys.argv[1]) as bv:
+    root = bv.get_function_at(bv.entry_point)
+    if root is None:
+        raise SystemExit("No function at the entry point")
+    cg = get_call_graph(bv).expand(root, direction="callees", max_depth=2)
+    print(root.name, "calls", [func.name for func in cg.callees(root)])
+```
+
 ## Python API
 
-As of `3.0`, the caller/callee relationships are backed by a real graph
-(`networkx.DiGraph`) that is decoupled from the UI, so you can query the call
-graph programmatically from the Binary Ninja Python console. Nodes are function
-start addresses and every edge points from a **caller** to a **callee**.
+Calltree uses a lightweight directed graph built with the Python standard
+library. No additional packages are needed for either the plugin manager or a
+manual checkout. You can query the graph from the Binary Ninja Python console
+or headlessly. Nodes are function start addresses and every edge points from
+a **caller** to a **callee**.
 
 The graph is expanded lazily around a function and cached per `BinaryView`, so it
 stays cheap even on large binaries.
@@ -132,39 +176,18 @@ for path in cg.all_paths("main", "system", cutoff=8):
 for func in cg.bfs(main, direction="callees", max_depth=3):
     print(func.name)
 
+# An independent subgraph, with edges still pointing from caller to callee.
+sub = cg.subgraph(main, direction="callees", max_depth=3)
+print(sub.number_of_nodes(), sub.number_of_edges())
+
 # --- Export ---
-cg.to_networkx()   # the underlying networkx.DiGraph
 cg.to_dict()       # serializable {"nodes": [...], "edges": [...]}
 cg.to_edge_list()  # [(caller_addr, callee_addr), ...]
 ```
 
-This plugin depends on [`networkx`](https://networkx.org/). Installing via the
-Binary Ninja plugin manager installs it automatically from `requirements.txt`; for
-manual installs, use the `Install python3 module` command palette action or
-`pip install networkx` against Binary Ninja's interpreter.
-
-### Manual / development checkouts
-
-If you cloned this repo straight into your Binary Ninja `plugins/` folder (instead
-of installing through the plugin manager), `requirements.txt` is **not** installed
-automatically, so you must add `networkx` to Binary Ninja's Python yourself:
-
-* **Easiest:** command palette (`CTRL/CMD-P`) → `Install python3 module` → enter
-  `networkx`.
-* **From a shell**, install into Binary Ninja's user `pythonXY` folder, e.g. on
-  macOS with the bundled Python 3.10:
-
-  ```bash
-  pip3 install --target \
-    "$HOME/Library/Application Support/Binary Ninja/python310" networkx
-  ```
-
-  (Linux uses `~/.binaryninja/pythonXY`; Windows uses
-  `%APPDATA%\Binary Ninja\pythonXY`.)
-
-**Restart Binary Ninja** afterwards — the plugin imports `networkx` at load time,
-so a running instance won't pick it up until relaunched. Without it, the call
-trees render empty and an error is logged.
+`cg.graph` and `sub` are Calltree `DiGraph` objects. Use `sub.nodes[addr]` for
+node attributes, iterate `sub.edges` for address pairs, or use `successors(addr)`
+and `predecessors(addr)` for direct neighbors.
 
 ## Architecture
 
