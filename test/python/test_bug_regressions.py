@@ -343,6 +343,24 @@ def _install_ui_stubs():
         def isVisible(self):
             return self._visible
 
+        def setVisible(self, value):
+            self._visible = value
+
+        def setEnabled(self, value):
+            pass
+
+        def setFocusPolicy(self, policy):
+            pass
+
+        def setAccessibleName(self, name):
+            pass
+
+        def setMinimumHeight(self, height):
+            pass
+
+        def setToolTip(self, text):
+            pass
+
         def palette(self):
             return QPalette()
 
@@ -421,10 +439,16 @@ def _install_ui_stubs():
         def setAlignment(self, v):
             pass
 
-        def setMinimumWidth(self, v):
+        def setBuddy(self, widget):
             pass
 
-    class QPushButton(QWidget):
+        def font(self):
+            return QFont()
+
+        def setFont(self, font):
+            pass
+
+    class QToolButton(QWidget):
         def __init__(self):
             super().__init__()
             self.clicked = Signal()
@@ -432,7 +456,7 @@ def _install_ui_stubs():
         def setIcon(self, icon):
             pass
 
-        def setToolTip(self, text):
+        def setAutoRaise(self, value):
             pass
 
         def setFixedSize(self, size):
@@ -452,16 +476,6 @@ def _install_ui_stubs():
 
         def value(self):
             return self._val
-
-    class QFrame(QWidget):
-        VLine = 1
-        Sunken = 2
-
-        def setFrameShape(self, s):
-            pass
-
-        def setFrameShadow(self, s):
-            pass
 
     class QFont(DummyObj):
         def __init__(self):
@@ -680,6 +694,9 @@ def _install_ui_stubs():
         def setUniformRowHeights(self, v):
             pass
 
+        def setAlternatingRowColors(self, value):
+            pass
+
         def header(self):
             return self._header
 
@@ -796,7 +813,8 @@ def _install_ui_stubs():
     qt_core.QPoint = DummyObj
     qt_core.QRectF = DummyObj
     qt_core.Qt = types.SimpleNamespace(
-        transparent=0, AlignLeft=1, AlignCenter=2, NoBrush=3, ElideNone=4
+        transparent=0, AlignLeft=1, AlignCenter=2, NoBrush=3, ElideNone=4,
+        StrongFocus=5,
     )
     qt_core.QTimer = types.SimpleNamespace(singleShot=lambda _ms, fn: fn())
 
@@ -820,13 +838,12 @@ def _install_ui_stubs():
     qt_widgets.QTreeView = QTreeView
     qt_widgets.QVBoxLayout = QLayout
     qt_widgets.QHBoxLayout = QLayout
-    qt_widgets.QPushButton = QPushButton
+    qt_widgets.QToolButton = QToolButton
     qt_widgets.QLineEdit = QLineEdit
     qt_widgets.QSpinBox = QSpinBox
     qt_widgets.QWidget = QWidget
     qt_widgets.QHeaderView = QHeaderView
     qt_widgets.QAbstractItemView = QAbstractItemView
-    qt_widgets.QFrame = QFrame
     qt_widgets.QLabel = QLabel
     qt_widgets.QTabWidget = QTabWidget
 

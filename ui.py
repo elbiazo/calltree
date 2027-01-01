@@ -20,13 +20,12 @@ from PySide6.QtWidgets import QTreeView
 from PySide6.QtWidgets import (
     QVBoxLayout,
     QHBoxLayout,
-    QPushButton,
+    QToolButton,
     QLineEdit,
     QSpinBox,
     QWidget,
     QHeaderView,
     QAbstractItemView,
-    QFrame,
     QLabel,
 )
 from binaryninja.settings import Settings
@@ -56,6 +55,7 @@ EXPAND_ALL_NODES = 5000  # rows revealed by the expand-all (+) button
 SEARCH_TREE_NODES = 20000  # render safety cap on the pruned search-result call tree
 RENDER_BATCH_SIZE = 128
 RENDER_SLICE = 0.008  # seconds before yielding to Qt
+TOOLBAR_HEIGHT = 26
 
 
 def _pm_icon(color: QColor, plus: bool, size: int = 16) -> QIcon:
@@ -111,9 +111,7 @@ def _recursion_icon(color: QColor, size: int = 16) -> QIcon:
 
 
 def _button_icon(kind: str, color: QColor, size: int = 16) -> QIcon:
-    """Draw a small, theme-colored toolbar icon at runtime (``kind`` is "pin",
-    "remove" or "graph"). Shared by the current-function toolbar (here) and imported
-    by init.py."""
+    """Draw a theme-colored pin, remove, or graph glyph."""
     pixmap = QPixmap(size, size)
     pixmap.fill(Qt.transparent)
     painter = QPainter(pixmap)
@@ -137,6 +135,26 @@ def _button_icon(kind: str, color: QColor, size: int = 16) -> QIcon:
         painter.drawLine(size - 4, 4, 4, size - 4)
     painter.end()
     return QIcon(pixmap)
+
+
+def _toolbar_button(icon, label, callback, *, tooltip=None):
+    button = QToolButton()
+    button.setAutoRaise(True)
+    button.setFocusPolicy(Qt.StrongFocus)
+    button.setFixedSize(QSize(TOOLBAR_HEIGHT, TOOLBAR_HEIGHT))
+    button.setIcon(icon)
+    button.setAccessibleName(label)
+    button.setToolTip(tooltip or label)
+    button.clicked.connect(callback)
+    return button
+
+
+def _section_label(text):
+    label = QLabel(text)
+    font = label.font()
+    font.setBold(True)
+    label.setFont(font)
+    return label
 
 
 class _FnTask(BackgroundTaskThread):
@@ -183,10 +201,10 @@ class CalltreeWidget(QWidget):
 
         calltree_layout = QVBoxLayout()
         calltree_layout.addLayout(self.cur_func_layout)
-        calltree_layout.addLayout(self.in_calltree)
-        calltree_layout.addLayout(self.out_calltree)
-        calltree_layout.setSpacing(0)
-        calltree_layout.setContentsMargins(0, 0, 0, 0)
+        calltree_layout.addLayout(self.in_calltree, 1)
+        calltree_layout.addLayout(self.out_calltree, 1)
+        calltree_layout.setSpacing(10)
+        calltree_layout.setContentsMargins(8, 6, 8, 8)
         self.setLayout(calltree_layout)
 
 
@@ -227,10 +245,8 @@ class MoreItem(QStandardItem):
 
 
 class _FuncNameLineEdit(QLineEdit):
-    """Read-only function-name field for the current-function row. Because the box is
-    pinned to the (narrow) search-box width, a long name is shown from the start and its
-    full text is exposed as a tooltip. Clicks are routed to the preview / commit
-    callbacks."""
+    """Read-only root function field. Long names are shown from the start and in full
+    in the tooltip. Clicks are routed to the preview / commit callbacks."""
 
     def __init__(self):
         super().__init__()
@@ -253,7 +269,7 @@ class _FuncNameLineEdit(QLineEdit):
             self._on_double(event)
 
 
-class CurrentFunctionNameLayout(QHBoxLayout):
+class CurrentFunctionNameLayout(QVBoxLayout):
     """Header showing the pane's root function. Clicking mirrors the call trees: a
     single click previews (navigate the main view without re-rooting the Current
     tab), a double click commits (navigate and re-root the Current tab)."""
@@ -263,55 +279,39 @@ class CurrentFunctionNameLayout(QHBoxLayout):
         self.sidebar = sidebar
         self.binary_view = None
         self.function = None
-        # A read-only line edit that stretches to fill the row (buttons stay right-
-        # aligned); long names show from the start and expose the full text as a tooltip.
+        self.setSpacing(4)
+        self.addWidget(_section_label("Root Function"))
+        row = QHBoxLayout()
+        row.setSpacing(2)
+        self.addLayout(row)
+
         self.cur_func_text = _FuncNameLineEdit()
+        self.cur_func_text.setAccessibleName("Root function")
+        self.cur_func_text.setPlaceholderText("No function selected")
+        self.cur_func_text.setMinimumHeight(TOOLBAR_HEIGHT)
         self.cur_func_text._on_click = self.preview_func
         self.cur_func_text._on_double = self.goto_func
-        super().addWidget(self.cur_func_text, 1)  # stretch so buttons stay right-aligned
-        self._add_toolbar()
+        row.addWidget(self.cur_func_text, 1)
 
-    def _add_toolbar(self):
-        """Graph / pin / close buttons on the current-function row, right-aligned and
-        styled like the per-pane search toolbar (25x25). They drive the owning
-        sidebar, so they are only added when one is present."""
-        if self.sidebar is None:
-            return
-        btn_size = QSize(25, 25)
-        icon_color = self.cur_func_text.palette().color(QPalette.ButtonText)
-
-        self.graph_button = QPushButton()
-        self.graph_button.setIcon(_button_icon("graph", icon_color))
-        self.graph_button.setToolTip(
-            "Open a call graph of the functions currently shown in both trees"
-        )
-        self.graph_button.setFixedSize(btn_size)
-        self.graph_button.clicked.connect(self.sidebar.create_call_graph)
-
-        self.pin_button = QPushButton()
-        self.pin_button.setIcon(_button_icon("pin", icon_color))
-        self.pin_button.setToolTip("Pin the current call tree in a new tab")
-        self.pin_button.setFixedSize(btn_size)
-        self.pin_button.clicked.connect(self.sidebar.pin_current_tab)
-
-        self.close_button = QPushButton()
-        self.close_button.setIcon(_button_icon("remove", icon_color))
-        self.close_button.setToolTip("Remove the active pinned tab")
-        self.close_button.setFixedSize(btn_size)
-        self.close_button.clicked.connect(self.sidebar.remove_current_tab)
-
-        separator = QFrame()
-        separator.setFrameShape(QFrame.VLine)
-        separator.setFrameShadow(QFrame.Sunken)
-
-        # [function box ··········] (space) [graph] | [pin] [close]
-        self.addSpacing(8)  # gap between the current-function box and the graph button
-        self.addWidget(self.graph_button)
-        self.addSpacing(6)
-        self.addWidget(separator)
-        self.addSpacing(6)
-        self.addWidget(self.pin_button)
-        self.addWidget(self.close_button)
+        if sidebar is not None:
+            icon_color = self.cur_func_text.palette().color(QPalette.ButtonText)
+            self.graph_button = _toolbar_button(
+                _button_icon("graph", icon_color), "Open call graph",
+                sidebar.create_call_graph,
+                tooltip="Open a call graph of the functions currently shown in both trees",
+            )
+            self.pin_button = _toolbar_button(
+                _button_icon("pin", icon_color), "Pin the current call tree in a new tab",
+                sidebar.pin_current_tab,
+            )
+            self.close_button = _toolbar_button(
+                _button_icon("remove", icon_color), "Remove the active pinned tab",
+                sidebar.remove_current_tab,
+            )
+            row.addSpacing(2)
+            row.addWidget(self.graph_button)
+            row.addWidget(self.pin_button)
+            row.addWidget(self.close_button)
 
     @property
     def cur_func(self):
@@ -353,11 +353,14 @@ class CallTreeUtilLayout(QHBoxLayout):
     def __init__(self, calltree: "CallTreeLayout"):
         super().__init__()
         self.calltree = calltree
-        btn_size = QSize(25, 25)
+        self.setSpacing(2)
         icon_color = calltree.treeview.palette().color(QPalette.ButtonText)
 
         self.func_filter = QLineEdit()
-        self.func_filter.setPlaceholderText("search all calls (Enter)")
+        self.func_filter.setAccessibleName(f"Search {calltree.label_name.lower()}")
+        self.func_filter.setPlaceholderText("Find calls (Enter)")
+        self.func_filter.setToolTip("Search all calls, including those outside the displayed depth")
+        self.func_filter.setMinimumHeight(TOOLBAR_HEIGHT)
         # Search is explicit (press Enter), not per-keystroke.
         self.func_filter.returnPressed.connect(self.trigger_search)
         # Built-in clear (x) button, shown only while there's text; clearing it drops
@@ -365,37 +368,34 @@ class CallTreeUtilLayout(QHBoxLayout):
         self.func_filter.setClearButtonEnabled(True)
         self.func_filter.textChanged.connect(self._on_search_text_changed)
 
-        # "cur of total" match counter, shown to the right of the search box only while
-        # a search is active (blank during normal browsing so an idle "0 of 0" is never
-        # mistaken for a failed search). A persistent min-width keeps the slot stable.
         self.match_label = QLabel("")
         self.match_label.setToolTip("Current match / total matches")
         self.match_label.setAlignment(Qt.AlignCenter)
-        self.match_label.setMinimumWidth(52)
 
-        self.prev_button = QPushButton()
-        self.prev_button.setIcon(_arrow_icon(icon_color, up=True))
-        self.prev_button.setToolTip("Previous match")
-        self.prev_button.setFixedSize(btn_size)
-        self.prev_button.clicked.connect(self.calltree.prev_match)
+        self.prev_button = _toolbar_button(
+            _arrow_icon(icon_color, up=True), "Previous match", self.calltree.prev_match
+        )
+        self.next_button = _toolbar_button(
+            _arrow_icon(icon_color, up=False), "Next match", self.calltree.next_match
+        )
 
-        self.next_button = QPushButton()
-        self.next_button.setIcon(_arrow_icon(icon_color, up=False))
-        self.next_button.setToolTip("Next match")
-        self.next_button.setFixedSize(btn_size)
-        self.next_button.clicked.connect(self.calltree.next_match)
-
-        super().addWidget(self.func_filter)
+        super().addWidget(self.func_filter, 1)
         super().addWidget(self.match_label)
-        super().addSpacing(6)  # gap before the prev/next match buttons
         super().addWidget(self.prev_button)
         super().addWidget(self.next_button)
+        self.clear_match_count()
 
     def set_match_count(self, cur, total):
         self.match_label.setText(f"{cur} of {total}")
+        self.match_label.setVisible(True)
+        self.prev_button.setEnabled(total > 0)
+        self.next_button.setEnabled(total > 0)
 
     def clear_match_count(self):
         self.match_label.setText("")
+        self.match_label.setVisible(False)
+        self.prev_button.setEnabled(False)
+        self.next_button.setEnabled(False)
 
     def trigger_search(self):
         self.calltree.do_search(self.func_filter.text())
@@ -413,32 +413,33 @@ class CallTreeHeaderLayout(QHBoxLayout):
     def __init__(self, calltree: "CallTreeLayout", label_name: str):
         super().__init__()
         self.calltree = calltree
-        btn_size = QSize(25, 25)
+        self.setSpacing(2)
         icon_color = calltree.treeview.palette().color(QPalette.ButtonText)
 
-        self.label = QLabel(label_name)
+        self.label = _section_label(label_name)
 
         self.spinbox = QSpinBox()
+        self.spinbox.setAccessibleName(f"{label_name} depth")
+        self.spinbox.setToolTip("Levels to expand on navigation (0 skips loading)")
+        self.spinbox.setMinimumHeight(TOOLBAR_HEIGHT)
         self.spinbox.valueChanged.connect(self.spinbox_changed)
         self.spinbox.setValue(calltree.func_depth)
+        depth_label = QLabel("Depth")
+        depth_label.setBuddy(self.spinbox)
 
-        self.expand_all_button = QPushButton()
-        self.expand_all_button.setIcon(_pm_icon(icon_color, plus=True))
-        self.expand_all_button.setToolTip(f"Expand up to {EXPAND_ALL_NODES:,} rows")
-        self.expand_all_button.setFixedSize(btn_size)
-        self.expand_all_button.clicked.connect(calltree.expand_all)
+        self.expand_all_button = _toolbar_button(
+            _pm_icon(icon_color, plus=True), "Expand all", calltree.expand_all,
+            tooltip=f"Expand up to {EXPAND_ALL_NODES:,} rows",
+        )
+        self.collapse_all_button = _toolbar_button(
+            _pm_icon(icon_color, plus=False), "Collapse all", calltree.collapse_all
+        )
 
-        self.collapse_all_button = QPushButton()
-        self.collapse_all_button.setIcon(_pm_icon(icon_color, plus=False))
-        self.collapse_all_button.setToolTip("Collapse all")
-        self.collapse_all_button.setFixedSize(btn_size)
-        self.collapse_all_button.clicked.connect(calltree.collapse_all)
-
-        # [<direction> Calls ················] [depth] (space) [⊞] [⊟]
         super().addWidget(self.label)
         super().addStretch(1)
+        super().addWidget(depth_label)
         super().addWidget(self.spinbox)
-        super().addSpacing(6)  # gap between the depth box and the expand button
+        super().addSpacing(2)
         super().addWidget(self.expand_all_button)
         super().addWidget(self.collapse_all_button)
 
@@ -473,6 +474,7 @@ class _CalltreeTreeView(QTreeView):
 class CallTreeLayout(QVBoxLayout):
     def __init__(self, label_name: str, depth: int, is_caller: bool, sidebar=None):
         super().__init__()
+        self.setSpacing(4)
         self.sidebar = sidebar
         self.label_name = label_name
         self.is_caller = is_caller
@@ -503,6 +505,8 @@ class CallTreeLayout(QVBoxLayout):
         self.proxy_model = QSortFilterProxyModel(self.treeview)
         self.proxy_model.setSourceModel(self.model)
         self.treeview.setModel(self.proxy_model)
+        self.treeview.setAccessibleName(label_name)
+        self.treeview.setAlternatingRowColors(True)
         self.treeview.setExpandsOnDoubleClick(False)
         self.treeview.setUniformRowHeights(True)
         # Track width as we insert rows rather than re-measuring the entire tree.

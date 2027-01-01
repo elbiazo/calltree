@@ -367,7 +367,7 @@ class CalltreeSidebarWidget(SidebarWidget):
         self.cur_func = None
         self._rendered_name = None
         self.current_calltree.cur_func_layout.function = None
-        self.current_calltree.cur_func_text.setText("None")
+        self.current_calltree.cur_func_text.setText("")
         self.current_calltree.in_calltree.clear()
         self.current_calltree.out_calltree.clear()
 

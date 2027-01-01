@@ -11,7 +11,7 @@ from time import monotonic
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QFontDatabase
 from PySide6.QtWidgets import QApplication, QWidget
 
 
@@ -128,10 +128,15 @@ def check_previews(pane, root):
     root.call_sites = [SimpleNamespace(address=49999, function=root)]
     pane.goto_first_func_use(index)
     stale = callbacks.get(timeout=5)
+    preview_reads = len(Function.reads)
     pane.goto_func(index)
     stale()
     bv.navigate.assert_called_once_with(bv.view, target.start)
     assert not pane.sidebar.skip_next_update
+    # A committed navigation reads the new root name to update its header.
+    assert all(kind == "name" for kind, t in Function.reads[preview_reads:]
+               if t is main_thread())
+    Function.reads.clear()
 
     bv.navigate.reset_mock()
     bv.navigate.return_value = False
@@ -194,10 +199,51 @@ def check_collapse(pane):
     print("OK: collapse during rendering keeps results closed and match controls usable")
 
 
+def check_search_toolbar(pane):
+    util = pane.util
+    assert util.match_label.isHidden()
+    assert not util.prev_button.isEnabled() and not util.next_button.isEnabled()
+    idle_width = util.func_filter.width()
+
+    pane.binary_view = Mock(arch=None)
+    pane.update_widget(Function(1, [Function(2)]), force=True)
+    util.func_filter.setText("no such function")
+    util.func_filter.returnPressed.emit()
+    wait_for(lambda: pane.model.item(0).text() == "No matches")
+    assert util.match_label.isVisible() and util.match_label.text() == "0 of 0"
+    assert not util.prev_button.isEnabled() and not util.next_button.isEnabled()
+    assert idle_width > util.func_filter.width()
+
+    util.func_filter.setText("func_2")
+    util.func_filter.returnPressed.emit()
+    wait_for(lambda: pane._match_index == 0)
+    assert util.prev_button.isEnabled() and util.next_button.isEnabled()
+
+    util.func_filter.clear()
+    wait_for(lambda: getattr(pane.model.item(0), "func", None) is not None)
+    assert util.match_label.isHidden()
+    assert not util.prev_button.isEnabled() and not util.next_button.isEnabled()
+    print("OK: idle search reclaims space and match controls follow the results")
+
+
 def main():
     app = QApplication(["sidebar_smoke", "-platform", "offscreen"])
     plugin, settings = load_sidebar()
     sidebar = plugin.CalltreeSidebarWidget("Calltree", None, None)
+    sidebar.resize(240, 520)
+    sidebar.show()
+    app.processEvents()
+    # The Windows offscreen backend may have no fonts unless QT_QPA_FONTDIR is set.
+    if QFontDatabase.families():
+        assert sidebar.width() == 240, "sidebar controls overflow at a narrow width"
+    root_field = sidebar.current_calltree.cur_func_text
+    root_field.setText("old function")
+    sidebar._clear_current_function()
+    assert not root_field.text() and not root_field.toolTip()
+    check_search_toolbar(sidebar.current_calltree.out_calltree)
+    sidebar.hide()
+    sidebar.current_calltree.out_calltree.clear()
+    Function.reads.clear()
     check_deep_navigation(sidebar.current_calltree)
     settings["calltree.max_nodes"] = 10
     pane = sidebar.current_calltree.out_calltree
