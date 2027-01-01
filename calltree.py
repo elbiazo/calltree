@@ -158,6 +158,14 @@ def _run_in_background(title, fn):
     _FnTask(title, fn).start()
 
 
+def _preview_address(sidebar, bv, address):
+    if sidebar is not None:
+        prev = sidebar.prev_location
+        sidebar.skip_next_update = prev is None or prev[0] != address
+    if bv.navigate(bv.view, address) is False and sidebar is not None:
+        sidebar.skip_next_update = False
+
+
 class CalltreeWidget(QWidget):
     """One call-tree tab: the current-function label plus the incoming and
     outgoing call trees. ``sidebar`` owns this widget and is passed down so tree
@@ -315,10 +323,7 @@ class CurrentFunctionNameLayout(QHBoxLayout):
             return
         if self.sidebar is not None:
             self.sidebar.preview_cancel.set()
-            prev = self.sidebar.prev_location
-            if prev is None or prev[0] != func.start:
-                self.sidebar.skip_next_update = True
-        self.binary_view.navigate(self.binary_view.view, func.start)
+        _preview_address(self.sidebar, self.binary_view, func.start)
 
     def goto_func(self, event):
         """Double click: navigate the main view to the function and re-root the
@@ -724,16 +729,20 @@ class CallTreeLayout(QVBoxLayout):
             for ref in caller.call_sites:
                 if preview_cancel.is_set() or cancelled():
                     return None
-                if target in bv.get_callees(ref.address, ref.function):
+                arch = getattr(ref, "arch", None)
+                callees = (
+                    bv.get_callees(ref.address, ref.function, arch)
+                    if arch is not None
+                    else bv.get_callees(ref.address, ref.function)
+                )
+                if target in callees:
                     return ref.address
             return None
 
         def preview(address):
             if address is None or preview_cancel.is_set():
                 return
-            prev = self.sidebar.prev_location if self.sidebar is not None else None
-            self._request_skip_update(prev is None or prev[0] != address)
-            bv.navigate(bv.view, address)
+            _preview_address(self.sidebar, bv, address)
 
         self._submit("Calltree: finding call site", find_site, preview)
 
@@ -864,6 +873,10 @@ class CallTreeLayout(QVBoxLayout):
             start()
 
     def _request_page(self, parent, func, level, path, offset=0):
+        graph = self._call_graph()
+        if graph is None:
+            return
+        revision = graph.begin_page()
         initial = parent is None
         bv, is_caller = self.binary_view, self.is_caller
         depth = self.func_depth if initial else 1
@@ -884,29 +897,37 @@ class CallTreeLayout(QVBoxLayout):
             if tree is None:
                 self._append_info(parent, "Could not load calls")
                 return
-            steps = self._render_page(parent, tree, level, path, offset)
+            steps = self._render_page(parent, tree, level, path, offset, graph, revision)
             self._render_batch(steps, self._cancel)
-            if initial and not tree.children:
-                self._append_info(parent, "No functions")
 
         self._submit("Calltree: loading calls", prepare, apply, debounce=initial)
 
-    def _render_page(self, parent, tree, level, path, offset):
+    def _render_page(self, parent, tree, level, path, offset, graph, revision):
         """Apply only prepared rows. A partial page must not mark a node expanded."""
-        graph = self._call_graph()
-        if graph is None:
+        def stale(addresses):
+            if graph is self._call_graph() and graph.page_is_current(revision, addresses):
+                return False
+            # A changed call list can invalidate earlier pages and their offsets.
+            collapsed = self._collapsed
+            self.update_widget(self.cur_func, force=True)
+            self._collapsed = collapsed
+            return True
+
+        if stale({tree.func.start}):
             return
-        graph.apply_dirty()
-        graph.add_function(tree.func, tree.data)
+        if not tree.children and level == 0 and offset == 0:
+            self._append_info(parent, "No functions")
         self._ensure_brushes()
         pending = deque([(parent, tree, level, path, offset)])
         loaded = []
         while pending:
             parent, branch, level, path, start = pending.popleft()
             edges = []
+            prepared = {branch.func.start: branch.data}
             expanded = set()
             for child in branch.children:
-                addr = graph.add_function(child.func, child.data)
+                addr = child.func.start
+                prepared[addr] = child.data
                 edges.append((branch.func, child.func))
                 name = child.data["demangled"] or child.data["name"] or f"sub_{addr:x}"
                 item = self._append_function(
@@ -931,6 +952,11 @@ class CallTreeLayout(QVBoxLayout):
                 self._append_row(parent, more, level + 1)
             elif not start:
                 expanded.add(branch.func.start)
+            if stale(prepared):
+                return
+            # No yield between installing the worker's attributes and adding edges.
+            for data in prepared.values():
+                graph.add_function(data["func"], data)
             graph.ingest_subtree(edges, expanded, self.is_caller)
 
         yield from self._expand_loaded(loaded)

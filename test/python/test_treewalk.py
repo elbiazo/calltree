@@ -57,6 +57,34 @@ class TreeWalkTests(unittest.TestCase):
         rows = treewalk.collect_rows(root, True, 1, name, Event().is_set, "func_50001")
         self.assertEqual([row.func for row in rows if row.matched], [target])
 
+    def test_dead_cycles_do_not_consume_the_search_budget(self):
+        group = [Function(i) for i in range(1, 13)]
+        for node in group:
+            node.callees = [other for other in group if other is not node]
+        target = Function(42)
+        group[0].callees.append(target)
+        root = Function(0, [group[0]])
+        rows = treewalk.collect_rows(root, False, 2, name, Event().is_set, "func_42")
+        self.assertEqual([row.func for row in rows], [group[0], target])
+        self.assertTrue(rows[-1].matched)
+
+    def test_search_keeps_distinct_cycle_exits_and_recursive_matches(self):
+        root, left, right, target = [Function(i) for i in range(4)]
+        root.callees = [left, right]
+        left.callees = [right, root]
+        right.callees = [left, target]
+        rows = treewalk.collect_rows(root, False, 10, name, Event().is_set, "func_3")
+        self.assertEqual([r.func for r in rows], [left, right, target, right, target])
+        self.assertEqual([r.level for r in rows], [1, 2, 3, 1, 2])
+        rows = treewalk.collect_rows(root, False, 10, name, Event().is_set, "func_0")
+        self.assertEqual([r.func for r in rows if r.recursive and r.matched], [root, root])
+
+    def test_search_does_not_leave_an_unmatched_trailing_path(self):
+        target = Function(42)
+        root = Function(0, [target, Function(1, [target])])
+        rows = treewalk.collect_rows(root, False, 2, name, Event().is_set, "func_42")
+        self.assertEqual([row.func for row in rows], [target])
+
     def test_superseded_search_stops_inside_a_wide_call_list(self):
         cancel = Event()
 

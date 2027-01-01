@@ -8,7 +8,7 @@ import sys
 from threading import Thread, current_thread, main_thread
 from time import monotonic
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QApplication, QWidget
@@ -110,7 +110,50 @@ def check_previews(pane, root):
     stale()
     bv.navigate.assert_called_once_with(bv.view, target.start)
     assert not pane.sidebar.skip_next_update
+
+    bv.navigate.reset_mock()
+    bv.navigate.return_value = False
+    pane.goto_first_func_use(index)
+    wait_for(lambda: bv.navigate.called)
+    assert not pane.sidebar.skip_next_update
+    bv.navigate.return_value = True
     print("OK: call-site previews run off-thread and cannot override a double click")
+
+
+def check_dirty_pages(pane):
+    def prepared_page():
+        deadline = monotonic() + 5
+        while callbacks.empty():
+            QApplication.processEvents()
+            assert monotonic() < deadline, "page worker did not finish"
+        return callbacks.get_nowait()
+
+    graph = pane._call_graph()
+    old, new = Function(70001), Function(70002)
+    root = Function(70000, [old])
+    pane.update_widget(root, force=True)
+    deliver = prepared_page()
+    root.children = [new]
+    graph.mark_dirty(root)
+    deliver()
+    wait_for(lambda: getattr(pane.model.item(0), "func", None) is new)
+    assert graph.callees(root) == [new]
+    assert old not in graph
+
+    root = Function(71000, [Function(i) for i in range(71001, 71004)])
+    pane.update_widget(root, force=True)
+    deliver = prepared_page()
+    with patch.object(sys.modules[type(pane).__module__], "RENDER_BATCH_SIZE", 1):
+        deliver()
+    assert pane.model.rowCount() == 1
+    removed = root.children.pop(0)
+    graph.mark_dirty(removed)
+    graph.apply_dirty()  # another pane consumes the dirty notification
+    wait_for(lambda: graph.is_expanded(root, "callees"))
+    assert removed not in graph and graph.callees(root) == root.children
+    assert [fn for _, fn in reversed(pane.collect_edges())] == root.children
+    assert all(t is not main_thread() for _, t in Function.reads)
+    print("OK: changes during preparation or rendering cannot restore obsolete edges")
 
 
 def check_collapse(pane):
@@ -183,6 +226,7 @@ def main():
     assert all(t is not main_thread() for _, t in Function.reads)
     print("OK: navigating during a render discards the remaining batches")
 
+    check_dirty_pages(pane)
     check_collapse(pane)
     pane.clear()
     app.processEvents()

@@ -283,9 +283,12 @@ next level to render. `_ensure_children` requests one level even if it is beyond
 the automatic depth. `_load_more` requests another `MAX_CHILDREN_PER_NODE` rows
 starting at the marker's offset, retaining the ancestor path for cycle detection.
 
-`_render_page` inserts prepared nodes and calls `ingest_subtree` on the main
-thread. It only marks a list complete if the whole neighbor list was read and
-included. A paged node can still be expanded fully through the Python API.
+`begin_page` applies pending changes and records the graph revision. Before
+committing a branch, `_render_page` checks for newly dirtied endpoints and
+updates applied by another pane. A stale page restarts from the root because
+its offsets may no longer be valid. Otherwise the main thread installs the
+prepared endpoint attributes and calls `ingest_subtree` without yielding.
+Only complete neighbor lists are marked expanded.
 
 ### Rendering and cancellation
 
@@ -315,8 +318,10 @@ Flow:
 1. `do_search(text)` shows "Searching all calls…" and submits `collect_rows`
    with the lowercased search text.
 2. The worker indexes the entire subtree, caching one name per address. It
-   follows reverse edges from matches to find their ancestors, then emits the
-   pruned tree in pre-order, stopping each path at a match or recursion marker.
+   follows reverse edges from matches and groups their ancestors into strongly
+   connected components. Inside a cycle, a branch must still reach a match
+   without repeating a non-matching ancestor. A path cut short by the row
+   budget is trimmed back to the last match.
 3. `_insert_rows` reconstructs the tree on the main thread in batches, marks
    matches in **bold**, and expands their parent rows.
 

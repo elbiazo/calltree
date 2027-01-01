@@ -92,8 +92,64 @@ class TreeRow(NamedTuple):
     recursive: bool
 
 
+def _match_components(children, parents, matches, cancelled):
+    """Iterative Kosaraju, starting on reverse edges at matches to prune unrelated nodes."""
+    seen = set()
+    order = []
+    for start in matches:
+        if start in seen:
+            continue
+        seen.add(start)
+        stack = [(start, iter(parents.get(start, ())))]
+        while stack:
+            if cancelled():
+                return {}
+            addr, it = stack[-1]
+            parent = next(it, None)
+            if parent is None:
+                order.append(addr)
+                stack.pop()
+            elif parent not in seen:
+                seen.add(parent)
+                stack.append((parent, iter(parents.get(parent, ()))))
+
+    components = {}
+    for start in reversed(order):
+        if start in components:
+            continue
+        components[start] = start
+        pending = [start]
+        while pending:
+            for child in children[pending.pop()]:
+                if cancelled():
+                    return {}
+                if child in seen and child not in components:
+                    components[child] = start
+                    pending.append(child)
+    return components
+
+
+def _has_exit(start, children, components, matches, path, cancelled):
+    """Can this cycle reach a match without revisiting a non-matching ancestor?"""
+    component = components[start]
+    seen = {start}
+    pending = [start]
+    while pending:
+        for child in children[pending.pop()]:
+            if cancelled():
+                return False
+            if child not in components:
+                continue
+            if child in matches or components[child] != component:
+                return True
+            if child not in path and child not in seen:
+                seen.add(child)
+                pending.append(child)
+    return False
+
+
 def _search(root, is_caller, needle, label, cancelled):
-    """Index reachable functions once, then keep matches and their ancestors."""
+    """Read each reachable function once, using addresses for subsequent walks."""
     children = {}
     parents = {}
     matches = set()
@@ -110,20 +166,11 @@ def _search(root, is_caller, needle, label, cancelled):
             if child_addr not in functions:
                 functions[child_addr] = child
                 pending.append(child)
-            # Different call sites can return separate wrappers for one function.
-            children[addr].append(functions[child_addr])
+            children[addr].append(child_addr)
             parents.setdefault(child_addr, []).append(addr)
 
-    keep = set(matches)
-    pending = list(matches)
-    while pending and not cancelled():
-        for addr in parents.get(pending.pop(), ()):
-            if cancelled():
-                return children, matches, keep
-            if addr not in keep:
-                keep.add(addr)
-                pending.append(addr)
-    return children, matches, keep
+    components = _match_components(children, parents, matches, cancelled)
+    return functions, children, matches, components
 
 
 def collect_rows(root, is_caller, budget, get_name, cancelled, needle=None):
@@ -135,25 +182,40 @@ def collect_rows(root, is_caller, budget, get_name, cancelled, needle=None):
             names[func.start] = get_name(func)
         return names[func.start]
 
+    path = {root.start}
     if needle is None:
         matches = set()
 
         def neighbors(func):
             return _unique_neighbors(func, is_caller, cancelled)
     else:
-        children, matches, keep = _search(root, is_caller, needle, label, cancelled)
+        functions, children, matches, components = _search(
+            root, is_caller, needle, label, cancelled
+        )
         if cancelled() or not matches:
             return []
 
         def neighbors(func):
-            for child in children[func.start]:
+            addr = func.start
+            for child in children[addr]:
                 if cancelled():
                     return
-                if child.start in keep:
-                    yield child
+                if child not in components:
+                    continue
+                if child not in matches:
+                    if child in path:
+                        continue
+                    # Only a choice inside the same component can lead back to a
+                    # blocked ancestor. A sole successor inherits the parent's exit.
+                    if (
+                        components[child] == components[addr]
+                        and len(children[addr]) > 1
+                        and not _has_exit(child, children, components, matches, path, cancelled)
+                    ):
+                        continue
+                yield functions[child]
 
     rows = []
-    path = {root.start}
     stack = [(root.start, neighbors(root))]
     while stack and len(rows) < budget and not cancelled():
         addr, it = stack[-1]
@@ -169,4 +231,8 @@ def collect_rows(root, is_caller, budget, get_name, cancelled, needle=None):
         if not recursive and not matched and len(rows) < budget:
             path.add(child.start)
             stack.append((child.start, neighbors(child)))
+    if needle is not None:
+        # The row budget may have cut the last branch before its match.
+        while rows and not rows[-1].matched:
+            rows.pop()
     return [] if cancelled() else rows

@@ -145,6 +145,7 @@ class CallGraph:
         # Addresses flagged changed (thread-safe); applied on the main thread.
         self._dirty = set()
         self._dirty_lock = threading.Lock()
+        self._revision = 0
 
     # ------------------------------------------------------------------ #
     # Node / resolution helpers
@@ -271,6 +272,7 @@ class CallGraph:
         with self._dirty_lock:
             if not self._dirty:
                 return
+            self._revision += 1
             dirty = list(self._dirty)
             self._dirty.clear()
         for addr in dirty:
@@ -282,6 +284,16 @@ class CallGraph:
                 self.graph.remove_node(addr)
             self._expanded.pop((addr, "callees"), None)
             self._expanded.pop((addr, "callers"), None)
+
+    def begin_page(self):
+        """Apply older updates before a worker starts reading this view."""
+        self.apply_dirty()
+        return self._revision
+
+    def page_is_current(self, revision, addresses):
+        """Check both pending notifications and updates consumed by another pane."""
+        with self._dirty_lock:
+            return revision == self._revision and self._dirty.isdisjoint(addresses)
 
     def is_expanded(self, func, direction, min_depth=1):
         """True if ``func``'s ``direction`` neighbors are already in the graph.
@@ -537,6 +549,7 @@ class CallGraph:
         self._expanded.clear()
         with self._dirty_lock:
             self._dirty.clear()
+            self._revision += 1
 
     # ------------------------------------------------------------------ #
     # Dunder conveniences
