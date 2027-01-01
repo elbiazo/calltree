@@ -124,8 +124,9 @@ python3 -I -S test/python/test_treewalk.py
 ```
 
 These are also registered as `python_treewalk` in CTest. They cover a wide
-caller list with a match beyond the display limit, cancellation during a
-walk, a deep cycle, and the difference between expanding and searching.
+caller list with a match beyond the display limit, shared call lists with
+path-specific recursion and overflow, cancellation during a walk, a deep
+cycle, and the difference between expanding and searching.
 
 For an end-to-end sidebar check, use a Python environment with PySide6 and
 the current checkout's plugin dependencies:
@@ -135,7 +136,8 @@ python3 test/python/sidebar_smoke.py
 ```
 
 This uses real Qt widgets offscreen and instrumented stand-ins for Binary
-Ninja. It gives a function 50,000 callees and a 10-row navigation budget.
+Ninja. It follows an 18-level chain in both directions with the registered
+defaults, then gives a function 50,000 callees and a 10-row navigation budget.
 It checks that only 10 children enter the graph initially, no name or
 neighbor reads run on the UI thread, the next page loads independently,
 and stale callbacks cannot overwrite a new selection. It also searches

@@ -37,6 +37,7 @@ def prepare_tree(
     """Prepare a breadth-first, row-budgeted tree or one page of a manual expansion."""
     descriptions = {}
     expandable = {}
+    pages = {}
 
     def branch(func):
         addr = func.start
@@ -64,13 +65,23 @@ def prepare_tree(
 
         start = offset if parent is tree else 0
         stop = start + min(page_size, budget)
+        if addr not in pages:
+            # Only the root can have an offset. Later paths to a shared function
+            # have less budget, so its first visible prefix is always enough.
+            visible = []
+            total = 0
+            neighbors = _unique_neighbors(parent.func, is_caller, cancelled)
+            for total, func in enumerate(neighbors, 1):
+                if start < total <= stop:
+                    visible.append(func)
+            pages[addr] = visible, total
+            expandable[addr] = bool(total)
+
+        visible, total = pages[addr]
         parent.children = []
-        total = 0
-        neighbors = _unique_neighbors(parent.func, is_caller, cancelled)
-        for total, func in enumerate(neighbors, 1):
-            # Count overflow by address only. Do not demangle or cache hidden rows.
-            if not start < total <= stop:
-                continue
+        for func in visible[:budget]:
+            if cancelled():
+                return None
             child = branch(func)
             parent.children.append(child)
             budget -= 1
@@ -78,8 +89,7 @@ def prepare_tree(
                 child.recursive = True
             else:
                 pending.append((child, level + 1, path | {func.start}))
-        expandable[addr] = bool(total)
-        parent.remaining = max(0, total - stop)
+        parent.remaining = max(0, total - start - len(parent.children))
     return None if cancelled() else tree
 
 

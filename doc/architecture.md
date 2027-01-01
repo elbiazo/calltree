@@ -271,10 +271,11 @@ loads on demand.
 
 `update_widget` requests a page immediately. `_request_page` shows a loading row
 and delays starting the worker by 35 ms to coalesce rapid navigation.
-`prepare_tree` reads neighbors breadth-first
-on a worker. The `calltree.max_nodes` budget applies to **all** function rows,
-including the root's direct neighbors. Overflow is counted by unique address,
-without reading names or creating graph nodes for hidden siblings.
+`prepare_tree` reads neighbors breadth-first on a worker. The `calltree.max_nodes`
+budget applies to **all** function rows, including the root's direct neighbors.
+Within one request, repeated paths to a function reuse its visible neighbors and
+unique neighbor count. Each path still gets its own recursion checks and draws
+from the remaining row budget. Hidden siblings need no names or graph nodes.
 
 Each `Branch` carries prepared node attributes. A recursive branch stops at
 its recursion icon. Otherwise `children=None` means a disclosure arrow is needed
@@ -448,8 +449,8 @@ Registered under the `calltree` group:
 
 | Setting                 | Default | Meaning |
 |-------------------------|---------|---------|
-| `calltree.in_depth`     | 10      | Initial incoming (callers) depth. |
-| `calltree.out_depth`    | 10      | Initial outgoing (callees) depth. |
+| `calltree.in_depth`     | 24      | Initial incoming (callers) depth. |
+| `calltree.out_depth`    | 24      | Initial outgoing (callees) depth. |
 | `calltree.pin_name_len` | 10      | Max characters shown on a pinned tab label. |
 | `calltree.max_nodes`    | 3000    | Safety cap on rows auto-expanded (BFS) on navigation. `minValue` 10, `maxValue` 1,000,000. Read dynamically each navigation. |
 

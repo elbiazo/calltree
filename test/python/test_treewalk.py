@@ -41,6 +41,31 @@ class TreeWalkTests(unittest.TestCase):
         self.assertEqual(a.remaining, 1)
         self.assertIsNone(b.children)
 
+    def test_shared_call_list_is_read_once_but_paths_have_separate_limits_and_cycles(self):
+        left, right = Function(1), Function(2)
+
+        class Shared:
+            start = 3
+            reads = 0
+
+            @property
+            def callees(self):
+                self.reads += 1
+                return [left, Function(4), Function(5)]
+
+        shared = Shared()
+        left.callees = right.callees = [shared]
+        tree = treewalk.prepare_tree(
+            Function(0, [left, right]), False, 24, 7, 2, name, Event().is_set
+        )
+        first, second = (side.children[0] for side in tree.children)
+        self.assertEqual(shared.reads, 1)
+        self.assertEqual([c.func.start for c in first.children], [1, 4])
+        self.assertEqual([c.func.start for c in second.children], [1])
+        self.assertEqual((first.remaining, second.remaining), (1, 2))
+        self.assertTrue(first.children[0].recursive)
+        self.assertFalse(second.children[0].recursive)
+
     def test_expand_stops_reading_at_the_last_visible_row(self):
         def wide():
             for i in range(1, 5001):

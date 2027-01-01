@@ -34,8 +34,8 @@ Settings().register_setting(
     {
         "title" : "Initial Function Incoming Depth",
         "type" : "number",
-        "default" : 10,
-        "description" : "Initial Function Incoming Depth",
+        "default" : 24,
+        "description" : "Levels of callers to expand on navigation, subject to Max Auto-Expand Nodes. Set to 0 to skip loading callers.",
         "ignore" : ["SettingsProjectScope", "SettingsResourceScope"]
     }
     """,
@@ -46,8 +46,8 @@ Settings().register_setting(
     {
         "title" : "Initial Function Outgoing Depth",
         "type" : "number",
-        "default" : 10,
-        "description" : "Initial Function Outgoing Depth",
+        "default" : 24,
+        "description" : "Levels of callees to expand on navigation, subject to Max Auto-Expand Nodes. Set to 0 to skip loading callees.",
         "ignore" : ["SettingsProjectScope", "SettingsResourceScope"]
     }
     """,

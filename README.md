@@ -40,7 +40,8 @@ Calltree is a plugin that generates call tree for a function. It is an alternati
   the current function and updated as you navigate.
 - **Background loading** — Calltree reads call lists and function names on a worker,
   then adds rows in small batches. Moving to a different function cancels obsolete
-  work. The auto-expand row limit includes direct callers and callees.
+  work. By default, each pane expands up to **24 levels** or **3,000 function rows**,
+  whichever comes first. The row limit includes direct callers and callees.
 - **Recursion marker** — a call back into an ancestor (e.g. `_ping → _pong → _ping`) is
   shown as a leaf with a recursion icon, so cycles are obvious and never expand forever.
 - **Clickable "… N more"** — each click loads up to 500 more children, so opening

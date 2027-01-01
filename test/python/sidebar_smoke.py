@@ -2,6 +2,7 @@
 """Exercise the actual Qt sidebar offscreen with instrumented Binary Ninja reads."""
 
 import importlib
+import json
 from pathlib import Path
 from queue import Empty, Queue
 import sys
@@ -49,8 +50,14 @@ class Function:
 def load_sidebar():
     package = ModuleType("sidebar_test")
     package.__path__ = [str(Path(__file__).resolve().parents[2])]
+    values = {}
+
+    def register_setting(key, schema):
+        values[key] = json.loads(schema)["default"]
+
     settings = Mock()
-    settings.get_integer.return_value = 10
+    settings.register_setting.side_effect = register_setting
+    settings.get_integer.side_effect = values.__getitem__
     sys.modules.update({
         "sidebar_test": package,
         "binaryninja": SimpleNamespace(
@@ -69,7 +76,7 @@ def load_sidebar():
             Sidebar=Mock(), SidebarWidget=SidebarWidget, SidebarWidgetType=Mock,
         ),
     })
-    return importlib.import_module("sidebar_test.init")
+    return importlib.import_module("sidebar_test.init"), values
 
 
 def wait_for(done):
@@ -83,6 +90,21 @@ def wait_for(done):
         except Empty:
             continue
         callback()
+
+
+def check_deep_navigation(widget):
+    chain = [Function(i) for i in range(19)]
+    for parent, child in zip(chain, chain[1:]):
+        parent.children = [child]
+        child.callers = [parent]
+    for pane, root in ((widget.out_calltree, chain[0]), (widget.in_calltree, chain[-1])):
+        pane.binary_view = Mock(arch=None)
+        pane.update_widget(root, force=True)
+        wait_for(lambda: len(pane.collect_edges()) == len(chain) - 1)
+        pane.clear()
+    assert all(t is not main_thread() for _, t in Function.reads)
+    Function.reads.clear()
+    print("OK: default navigation follows a deep chain in both directions")
 
 
 def check_previews(pane, root):
@@ -174,8 +196,10 @@ def check_collapse(pane):
 
 def main():
     app = QApplication(["sidebar_smoke", "-platform", "offscreen"])
-    plugin = load_sidebar()
+    plugin, settings = load_sidebar()
     sidebar = plugin.CalltreeSidebarWidget("Calltree", None, None)
+    check_deep_navigation(sidebar.current_calltree)
+    settings["calltree.max_nodes"] = 10
     pane = sidebar.current_calltree.out_calltree
     pane.binary_view = Mock(arch=None)
     root = Function(0, [Function(i) for i in range(1, 50001)])
