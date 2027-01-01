@@ -5,11 +5,15 @@ This mirrors the fixture call graph defined in ``test/src/call_graph.cpp`` using
 lightweight stub objects that quack like Binary Ninja ``Function`` / ``BinaryView``
 objects. It exercises the whole ``CallGraph`` Python API (expand, queries, search,
 path-finding, traversal, export, caching, cycle-safety) so you can validate the
-graph logic anywhere ``networkx`` is installed.
+graph logic with just the Python standard library.
 
 Run directly::
 
     python3 test/python/standalone_smoke.py
+
+Or test the installed package without falling back to the source file::
+
+    uv run --locked python -I test/python/standalone_smoke.py --installed
 
 or via CTest (registered automatically by test/CMakeLists.txt)::
 
@@ -20,16 +24,19 @@ import importlib.util
 import os
 import sys
 
-# Locate callgraph.py at the repository root (two levels up from this file) and
-# import it directly, so we don't need Binary Ninja to have loaded the plugin.
-_HERE = os.path.dirname(os.path.abspath(__file__))
-_CALLGRAPH_PY = os.path.normpath(os.path.join(_HERE, "..", "..", "callgraph.py"))
+if "--installed" in sys.argv[1:]:
+    from calltree import CallGraph, get_call_graph
 
-_spec = importlib.util.spec_from_file_location("calltree_callgraph", _CALLGRAPH_PY)
-_mod = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_mod)
-CallGraph = _mod.CallGraph
-get_call_graph = _mod.get_call_graph
+    print("Testing installed package:", sys.modules["calltree"].__file__)
+    assert "calltree.ui" not in sys.modules
+else:
+    _HERE = os.path.dirname(os.path.abspath(__file__))
+    _CALLGRAPH_PY = os.path.normpath(os.path.join(_HERE, "..", "..", "callgraph.py"))
+    _spec = importlib.util.spec_from_file_location("calltree_callgraph", _CALLGRAPH_PY)
+    _mod = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
+    CallGraph = _mod.CallGraph
+    get_call_graph = _mod.get_call_graph
 
 
 class StubFunc:
@@ -121,6 +128,50 @@ def names(funcs):
     return sorted(f.name for f in funcs if f is not None)
 
 
+def check_bounded_walks(cg, f):
+    top, bottom = f["diamond_top"], f["diamond_bottom"]
+    for walk in (cg.bfs, cg.dfs):
+        assert walk(top, max_depth=0) == [top]
+        assert walk(top, max_depth=1) == [top, f["diamond_left"], f["diamond_right"]]
+        assert names(walk(bottom, "callers", max_depth=1)) == [
+            "diamond_bottom", "diamond_left", "diamond_right"
+        ]
+        assert walk("missing") == []
+    assert not list(cg.all_paths(top, bottom, cutoff=1))
+    assert len(list(cg.all_paths(top, bottom, cutoff=2))) == 2
+    assert list(cg.all_paths(top, top, cutoff=0)) == [[top]]
+    assert cg.shortest_path(bottom, top) == []
+    assert cg.shortest_path("run_all", "leaf_add") == [f["run_all"], f["leaf_add"]]
+
+
+def check_graph_updates(cg, f):
+    ping, pong = f["ping"], f["pong"]
+    sub = cg.subgraph(pong, "callers", max_depth=1)
+    assert set(sub.edges) == {(ping.start, pong.start), (pong.start, ping.start)}
+    sub.nodes[ping.start]["name"] = "changed"
+    sub.remove_node(pong.start)
+    assert cg.find("ping") is ping and cg.callees(ping) == [pong]
+
+    factorial, root = f["factorial"], f["run_all"]
+    cg.mark_dirty(factorial)
+    cg.apply_dirty()
+    assert factorial not in cg and factorial not in cg.callees(root)
+    cg.ingest_subtree([(root, factorial), (factorial, factorial)] * 2, set(), False)
+    assert cg.callees(factorial) == [factorial]
+    assert cg.callers(factorial) == [root, factorial]
+    assert cg.to_edge_list().count((root.start, factorial.start)) == 1
+
+
+def check_deep_chain():
+    chain = [StubFunc(i, str(i)) for i in range(1500)]
+    for parent, child in zip(chain, chain[1:]):
+        _link(parent, child)
+    cg = CallGraph(StubBV(chain)).expand(chain[0], "callees", max_depth=len(chain))
+    assert cg.dfs(0) == chain
+    assert cg.shortest_path(0, chain[-1]) == chain
+    assert list(cg.all_paths(0, chain[-1])) == [chain]
+
+
 def main():
     bv, f = build_world()
     cg = get_call_graph(bv)
@@ -181,7 +232,11 @@ def main():
     d = cg.to_dict()
     assert {n["name"] for n in d["nodes"]} >= {"main", "run_all", "leaf_add"}
     assert all("caller" in e and "callee" in e for e in d["edges"])
-    assert len(cg.to_edge_list()) == cg.to_networkx().number_of_edges()
+    assert cg.to_edge_list() == [(e["caller"], e["callee"]) for e in d["edges"]]
+
+    check_bounded_walks(cg, f)
+    check_graph_updates(cg, f)
+    check_deep_chain()
 
     # --- Caching ---
     assert get_call_graph(bv) is cg

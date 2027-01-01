@@ -8,7 +8,7 @@ mutual recursion, aggregating entry point).
 
 Two ways to run it:
 
-1. Headless (needs a Binary Ninja commercial license + networkx)::
+1. Headless (needs a Binary Ninja license with headless support)::
 
        python3 test/python/test_callgraph_api.py /path/to/build/calltree_sample
 

@@ -53,7 +53,7 @@ find_program(CALLTREE_PYTHON NAMES python3 python)
 if(CALLTREE_PYTHON)
     add_test(
         NAME python_standalone_smoke
-        COMMAND ${CALLTREE_PYTHON}
+        COMMAND ${CALLTREE_PYTHON} -I -S
                 ${CMAKE_CURRENT_SOURCE_DIR}/python/standalone_smoke.py
     )
     add_test(
@@ -65,5 +65,10 @@ if(CALLTREE_PYTHON)
         NAME python_bug_regressions
         COMMAND ${CALLTREE_PYTHON}
                 ${CMAKE_CURRENT_SOURCE_DIR}/python/test_bug_regressions.py
+    )
+    add_test(
+        NAME python_treewalk
+        COMMAND ${CALLTREE_PYTHON} -I -S
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_treewalk.py
     )
 endif()

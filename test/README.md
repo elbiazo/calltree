@@ -14,8 +14,10 @@ test/
 ├── tests/                   # zero-dependency C++ unit tests (CTest)
 │   ├── test_framework.hpp
 │   └── test_call_graph.cpp
-└── python/                  # Python examples for the CallGraph API
+└── python/                  # Python examples and sidebar checks
     ├── standalone_smoke.py  # no Binary Ninja required
+    ├── test_treewalk.py     # worker algorithms, standard library only
+    ├── sidebar_smoke.py     # offscreen Qt sidebar
     └── test_callgraph_api.py# loads calltree_sample in Binary Ninja
 ```
 
@@ -64,21 +66,35 @@ CTest registers each documented case (`leaf`, `callers_chain`, `diamond_paths`,
 ### `standalone_smoke.py` — no Binary Ninja needed
 
 Rebuilds the same call graph with stub `Function`/`BinaryView` objects and
-exercises the entire `CallGraph` API (only `networkx` is required):
+exercises the `CallGraph` API using only the standard library. The flags below
+isolate Python from user configuration and installed site packages:
 
 ```bash
-python3 test/python/standalone_smoke.py
+python3 -I -S test/python/standalone_smoke.py
 ```
+
+To test the installed package rather than loading `callgraph.py` directly:
+
+```sh
+uv run --locked python -I test/python/standalone_smoke.py --installed
+```
+
+The same command works from a separate uv project after `uv add /path/to/calltree`:
+use the absolute path to `standalone_smoke.py`. It prints the imported package
+location and runs the checks without loading the sidebar.
 
 ### `test_callgraph_api.py` — against the real binary
 
 Loads `calltree_sample` in Binary Ninja and asserts the extracted graph matches
-the documented structure. Needs a Binary Ninja commercial license (headless) and
-`networkx` installed in Binary Ninja's Python.
+the documented structure. Use an interpreter with the Binary Ninja API and a
+license that supports headless analysis.
 
 ```bash
 # Headless:
 python3 test/python/test_callgraph_api.py test/build/calltree_sample
+
+# In the uv environment after the Binary Ninja API setup in the main README:
+uv run --locked python test/python/test_callgraph_api.py test/build/calltree_sample
 
 # Or, in the Binary Ninja GUI console after opening calltree_sample:
 exec(open("<path>/test/python/test_callgraph_api.py").read())
@@ -112,3 +128,38 @@ both work.
 | `ping ⇄ pong`              | A→B→A cycle handling, mutual `reaches()`               |
 | `diamond_*`, `chain_*`     | `search()` (substring / regex)                         |
 | callers-direction BFS      | `bfs(direction="callers")` reaches `main`              |
+
+## Large call trees
+
+Run the worker tests with no site packages or Binary Ninja installation:
+
+```sh
+python3 -I -S test/python/test_treewalk.py
+```
+
+These are also registered as `python_treewalk` in CTest. They cover a wide
+caller list with a match beyond the display limit, shared call lists with
+path-specific recursion and overflow, cancellation during a walk, a deep
+cycle, and the difference between expanding and searching.
+
+For an end-to-end sidebar check, use a Python environment with PySide6 and
+the current checkout's plugin dependencies:
+
+```sh
+python3 test/python/sidebar_smoke.py
+```
+
+This uses real Qt widgets offscreen and instrumented stand-ins for Binary
+Ninja. It follows an 18-level chain in both directions with the registered
+defaults, then gives a function 50,000 callees and a 10-row navigation budget.
+It checks that only 10 children enter the graph initially, no name or
+neighbor reads run on the UI thread, the next page loads independently,
+and stale callbacks cannot overwrite a new selection. It also searches
+for the last callee, interrupts a large render, and checks that a pending
+call-site preview cannot override a double click. Collapsing a partially
+rendered search must leave the tree closed with usable match controls.
+
+In Binary Ninja, lower `Calltree`'s **Max Auto-Expand Nodes** to 10, navigate
+to a function with many callers, and open **… N more**. Switch functions
+during **+** or a search. The new function should stay selected even after
+the old worker finishes. Restore your previous setting afterward.

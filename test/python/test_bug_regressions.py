@@ -335,6 +335,7 @@ def _install_ui_stubs():
         def __init__(self, *args, **kwargs):
             super().__init__()
             self._visible = True
+            self.destroyed = Signal()
 
         def setLayout(self, layout):
             self._layout = layout
@@ -599,6 +600,9 @@ def _install_ui_stubs():
         def item(self, row):
             return self._root.child(row)
 
+        def removeRow(self, row):
+            self._root.removeRow(row)
+
         def indexFromItem(self, item):
             return ModelIndex(item)
 
@@ -673,6 +677,9 @@ def _install_ui_stubs():
         def setExpandsOnDoubleClick(self, v):
             pass
 
+        def setUniformRowHeights(self, v):
+            pass
+
         def header(self):
             return self._header
 
@@ -711,6 +718,12 @@ def _install_ui_stubs():
 
         def setCurrentIndex(self, idx):
             self._cur_idx = idx
+
+        def sizeHintForIndex(self, idx):
+            return types.SimpleNamespace(width=lambda: 1)
+
+        def indentation(self):
+            return 1
 
         def scrollTo(self, idx, hint=None):
             pass
@@ -856,6 +869,7 @@ def _install_ui_stubs():
     bn.ThemeColor = types.SimpleNamespace(CodeSymbolColor=1, ImportColor=2)
     bn.BackgroundTaskThread = BackgroundTaskThread
     bn.execute_on_main_thread = lambda fn: fn()
+    bn.log_error = lambda *a: None
     bn.BinaryDataNotification = BinaryDataNotification
     bn.NotificationType = types.SimpleNamespace(FunctionUpdates=1)
     bn.demangle_ms = lambda arch, name: (None, name)
@@ -1029,7 +1043,9 @@ class UIRegressionTests(unittest.TestCase):
             pane.expand_all()
             sidebar.calltree_tab.setCurrentIndex(1)
             sidebar.calltree_tab.setCurrentIndex(0)
-        pending.pop()()
+        self.assertTrue(pane._expanding)
+        for work in pending:
+            work()
         self.assertEqual(pane.collect_edges(), [(root, child), (child, leaf)])
 
     def test_rename_updates_current_header_and_new_pin(self):

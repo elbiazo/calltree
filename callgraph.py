@@ -12,7 +12,7 @@ can be used headlessly from the Binary Ninja Python console, e.g.::
     for func in cg.bfs("main", direction="callees", max_depth=3):
         print(func.name)
 
-The graph is a ``networkx.DiGraph`` where each node is a function *start address*
+Each node in the graph is a function *start address*
 (a stable, unique ``int``) and every edge points from a **caller** to a **callee**.
 Therefore ``successors`` are callees and ``predecessors`` are callers.
 
@@ -27,14 +27,7 @@ from collections import deque
 import re
 import threading
 import weakref
-
-try:
-    import networkx as nx
-except ImportError as _nx_error:  # pragma: no cover - exercised only when missing
-    nx = None
-    _NX_ERROR = _nx_error
-else:
-    _NX_ERROR = None
+from collections import deque
 
 try:
     from .demangle import demangle_name
@@ -43,26 +36,74 @@ except ImportError:  # allow standalone import (tests) outside the package conte
         return function_name
 
 
-_NX_MESSAGE = (
-    "calltree requires the 'networkx' package. Install it into Binary Ninja's "
-    "Python environment via the 'Install python3 module' command palette action, "
-    "or run 'pip install networkx' against Binary Ninja's interpreter."
-)
+class DiGraph:
+    """Address-keyed nodes with insertion-ordered, duplicate-free adjacency."""
 
-# Surface a clear, one-time error in the Binary Ninja log if networkx is missing,
-# without crashing plugin import (the UI degrades to empty trees).
-if nx is None:  # pragma: no cover - depends on environment
-    try:
-        import binaryninja
+    def __init__(self):
+        self.nodes = {}
+        self._succ = {}
+        self._pred = {}
 
-        binaryninja.log_error(_NX_MESSAGE)
-    except Exception:
-        pass
+    def add_node(self, addr, **data):
+        if addr in self.nodes:
+            self.nodes[addr].update(data)
+            return
+        self.nodes[addr] = data
+        self._succ[addr] = {}
+        self._pred[addr] = {}
 
+    def add_edge(self, caller, callee):
+        """Connect two existing function nodes, including recursive calls."""
+        outgoing, incoming = self._succ[caller], self._pred[callee]
+        outgoing[callee] = None
+        incoming[caller] = None
 
-def _require_networkx():
-    if nx is None:
-        raise ImportError(_NX_MESSAGE) from _NX_ERROR
+    def remove_node(self, addr):
+        for callee in self._succ[addr]:
+            del self._pred[callee][addr]
+        for caller in self._pred[addr]:
+            del self._succ[caller][addr]
+        del self._succ[addr], self._pred[addr], self.nodes[addr]
+
+    def has_node(self, addr):
+        return addr in self.nodes
+
+    def has_edge(self, caller, callee):
+        return callee in self._succ.get(caller, ())
+
+    def successors(self, addr):
+        return iter(self._succ[addr])
+
+    def predecessors(self, addr):
+        return iter(self._pred[addr])
+
+    @property
+    def edges(self):
+        for caller, callees in self._succ.items():
+            for callee in callees:
+                yield caller, callee
+
+    def number_of_nodes(self):
+        return len(self.nodes)
+
+    def number_of_edges(self):
+        return sum(map(len, self._succ.values()))
+
+    def subgraph(self, addrs):
+        """Copy the nodes and every edge between them, not just traversal edges."""
+        result = DiGraph()
+        for addr in addrs:
+            result.add_node(addr, **self.nodes[addr])
+        for caller in result.nodes:
+            for callee in self._succ[caller]:
+                if callee in result.nodes:
+                    result.add_edge(caller, callee)
+        return result
+
+    def clear(self):
+        self.nodes.clear()
+        self._succ.clear()
+        self._pred.clear()
 
 
 def _safe_demangle(bv, name):
@@ -81,6 +122,17 @@ def _addr_of(node):
     return getattr(node, "start", None)
 
 
+def describe_function(bv, func):
+    """Read node attributes without touching the shared graph or the UI."""
+    name = func.name
+    return {
+        "name": name,
+        "demangled": _safe_demangle(bv, name),
+        "symbol_type": getattr(getattr(func, "symbol", None), "type", None),
+        "func": func,
+    }
+
+
 def _dedup_by_addr(funcs):
     """Deduplicate function-like objects by start address (order-preserving)."""
     seen = {}
@@ -92,7 +144,7 @@ def _dedup_by_addr(funcs):
 
 
 def gather_subtree(root_func, is_caller, max_depth, max_nodes=None):
-    """Walk a call subtree using only Binary Ninja reads (no networkx / Qt).
+    """Walk a call subtree using only Binary Ninja reads (no shared graph or Qt).
 
     Returns ``(edges, expanded)`` where ``edges`` is a list of ``(parent, child)``
     Function pairs (parent calls child for the callees direction; child calls parent
@@ -365,7 +417,7 @@ def collect_tree_rows(bv, root_func, is_caller, budget, needle=None, demangler=N
 
 
 class CallGraph:
-    """A lazily-expanded, cached call graph backed by :class:`networkx.DiGraph`.
+    """A lazily-expanded, cached call graph backed by :class:`DiGraph`.
 
     Edges point from caller to callee. All query methods accept a *node* argument
     that may be a Binary Ninja ``Function``, a function start address (``int``), or
@@ -373,30 +425,25 @@ class CallGraph:
     """
 
     def __init__(self, bv):
-        _require_networkx()
         self.bv = bv
-        self.graph = nx.DiGraph()
+        self.graph = DiGraph()
         # Memo of how deep a given (address, direction) root has been expanded.
         self._expanded = {}
         # Addresses flagged changed (thread-safe); applied on the main thread.
         self._dirty = set()
         self._dirty_lock = threading.Lock()
+        self._revision = 0
 
     # ------------------------------------------------------------------ #
     # Node / resolution helpers
     # ------------------------------------------------------------------ #
-    def add_function(self, func):
+    def add_function(self, func, data=None):
         """Add ``func`` as a node (if new) and return its start address."""
         addr = func.start
         if not self.graph.has_node(addr):
-            name = func.name
-            self.graph.add_node(
-                addr,
-                name=name,
-                demangled=_safe_demangle(self.bv, name),
-                symbol_type=getattr(getattr(func, "symbol", None), "type", None),
-                func=func,
-            )
+            if data is None:
+                data = describe_function(self.bv, func)
+            self.graph.add_node(addr, **data)
         return addr
 
     def _resolve_addr(self, node):
@@ -550,6 +597,7 @@ class CallGraph:
         with self._dirty_lock:
             if not self._dirty:
                 return
+            self._revision += 1
             dirty = list(self._dirty)
             self._dirty.clear()
 
@@ -604,6 +652,16 @@ class CallGraph:
             self._expanded.pop((addr, "callees"), None)
             self._expanded.pop((addr, "callers"), None)
 
+    def begin_page(self):
+        """Apply older updates before a worker starts reading this view."""
+        self.apply_dirty()
+        return self._revision
+
+    def page_is_current(self, revision, addresses):
+        """Check both pending notifications and updates consumed by another pane."""
+        with self._dirty_lock:
+            return revision == self._revision and self._dirty.isdisjoint(addresses)
+
     def is_expanded(self, func, direction, min_depth=1):
         """True if ``func``'s ``direction`` neighbors are already in the graph.
 
@@ -616,7 +674,7 @@ class CallGraph:
         """Merge gathered ``(parent, child)`` pairs into the graph (MAIN thread).
 
         Companion to :func:`gather_subtree`: the worker gathers the edges without
-        touching networkx, and this adds them and marks the walked nodes expanded.
+        touching the graph, and this adds them and marks the walked nodes expanded.
         """
         direction = "callers" if is_caller else "callees"
         for parent, child in edges:
@@ -635,7 +693,7 @@ class CallGraph:
 
         Intended for bulk/whole-graph work (search, export). ``progress(done,
         total)`` and ``is_cancelled()`` are optional callbacks. This reads analysis
-        and mutates networkx, so run it on the thread that owns the graph (or on a
+        and mutates the graph, so run it on the thread that owns the graph (or on a
         private CallGraph that is swapped in on the main thread).
         """
         self.apply_dirty()
@@ -694,7 +752,7 @@ class CallGraph:
 
     def functions(self):
         """All ``Function`` objects currently in the graph."""
-        return [data.get("func") for _, data in self.graph.nodes(data=True)]
+        return [data.get("func") for data in self.graph.nodes.values()]
 
     def display_name(self, func, demangled=True):
         """Return a non-empty (demangled) display name for ``func``.
@@ -739,7 +797,7 @@ class CallGraph:
                 return needle in name.lower()
 
         results = []
-        for _, data in self.graph.nodes(data=True):
+        for data in self.graph.nodes.values():
             name = data.get("demangled") if demangled else data.get("name")
             if not name:
                 name = data.get("name") or ""
@@ -749,94 +807,122 @@ class CallGraph:
 
     def find(self, name, demangled=True):
         """Return the first function whose (demangled or raw) name equals ``name``."""
-        for _, data in self.graph.nodes(data=True):
+        for data in self.graph.nodes.values():
             candidate = data.get("demangled") if demangled else data.get("name")
             if candidate == name or data.get("name") == name:
                 return data.get("func")
         return None
 
     # ------------------------------------------------------------------ #
-    # Path finding (networkx-powered)
+    # Path finding
     # ------------------------------------------------------------------ #
+    def _adjacent(self, addr, direction):
+        if direction == "callers":
+            return self.graph.predecessors(addr)
+        return self.graph.successors(addr)
+
+    def _bfs(self, root, direction="callees", max_depth=None, target=None):
+        """Map each address to its shortest-path parent, in discovery order."""
+        addr = self._resolve_addr(root)
+        if not self.graph.has_node(addr):
+            return {}
+        parents = {addr: None}
+        if addr == target:
+            return parents
+        queue = deque([(addr, 0)])
+        while queue:
+            cur, depth = queue.popleft()
+            if max_depth is not None and depth >= max_depth:
+                break
+            for child in self._adjacent(cur, direction):
+                if child not in parents:
+                    parents[child] = cur
+                    if child == target:
+                        return parents
+                    queue.append((child, depth + 1))
+        return parents
+
     def reaches(self, src, dst):
         """True if ``dst`` is reachable from ``src`` following call edges."""
-        s, d = self._resolve_addr(src), self._resolve_addr(dst)
-        if s is None or d is None:
-            return False
-        if not (self.graph.has_node(s) and self.graph.has_node(d)):
-            return False
-        return nx.has_path(self.graph, s, d)
+        target = self._resolve_addr(dst)
+        return self.graph.has_node(target) and target in self._bfs(src, target=target)
 
     def shortest_path(self, src, dst):
         """Shortest call path from ``src`` to ``dst`` as a list of functions."""
-        s, d = self._resolve_addr(src), self._resolve_addr(dst)
-        if s is None or d is None:
+        target = self._resolve_addr(dst)
+        if not self.graph.has_node(target):
             return []
-        if not (self.graph.has_node(s) and self.graph.has_node(d)):
+        parents = self._bfs(src, target=target)
+        if target not in parents:
             return []
-        try:
-            path = nx.shortest_path(self.graph, s, d)
-        except nx.NetworkXNoPath:
-            return []
-        return self._funcs_for(path)
+        path = []
+        while target is not None:
+            path.append(target)
+            target = parents[target]
+        return self._funcs_for(reversed(path))
 
     def all_paths(self, src, dst, cutoff=None):
         """Yield every simple call path from ``src`` to ``dst`` (lists of functions)."""
         s, d = self._resolve_addr(src), self._resolve_addr(dst)
-        if s is None or d is None:
-            return
         if not (self.graph.has_node(s) and self.graph.has_node(d)):
             return
-        for path in nx.all_simple_paths(self.graph, s, d, cutoff=cutoff):
-            yield self._funcs_for(path)
+        if cutoff is not None and cutoff < 0:
+            return
+        if s == d:
+            yield self._funcs_for([s])
+            return
+        if cutoff == 0:
+            return
+
+        # Only exclude ancestors of the current path: a diamond may revisit a node.
+        path = {s: None}
+        stack = [self.graph.successors(s)]
+        while stack:
+            child = next(stack[-1], None)
+            if child is None:
+                stack.pop()
+                path.popitem()
+            elif child in path:
+                continue
+            elif child == d:
+                yield self._funcs_for([*path, d])
+            elif cutoff is None or len(path) < cutoff:
+                path[child] = None
+                stack.append(self.graph.successors(child))
 
     # ------------------------------------------------------------------ #
     # Traversal / export
     # ------------------------------------------------------------------ #
-    def _directed_view(self, direction):
-        if direction == "callers":
-            return self.graph.reverse(copy=False)
-        return self.graph
-
     def bfs(self, root, direction="callees", max_depth=None):
         """Breadth-first traversal from ``root`` (root included as first element)."""
-        addr = self._resolve_addr(root)
-        if addr is None or not self.graph.has_node(addr):
-            return []
-        view = self._directed_view(direction)
-        order = [addr]
-        order.extend(v for _, v in nx.bfs_edges(view, addr, depth_limit=max_depth))
-        return self._funcs_for(order)
+        return self._funcs_for(self._bfs(root, direction, max_depth))
 
     def dfs(self, root, direction="callees", max_depth=None):
         """Depth-first traversal from ``root`` (root included as first element)."""
         addr = self._resolve_addr(root)
         if addr is None or not self.graph.has_node(addr):
             return []
-        view = self._directed_view(direction)
-        order = [addr]
-        order.extend(v for _, v in nx.dfs_edges(view, addr, depth_limit=max_depth))
-        return self._funcs_for(order)
+        seen = {addr: None}
+        stack = [self._adjacent(addr, direction)]
+        while stack:
+            if max_depth is not None and len(stack) > max_depth:
+                stack.pop()
+                continue
+            child = next(stack[-1], None)
+            if child is None:
+                stack.pop()
+            elif child not in seen:
+                seen[child] = None
+                stack.append(self._adjacent(child, direction))
+        return self._funcs_for(seen)
 
     def subgraph(self, root, direction="callees", max_depth=None):
-        """Return a ``networkx.DiGraph`` of everything reachable from ``root``.
+        """Return an independent :class:`DiGraph` of nodes reachable from ``root``.
 
         Edge directions in the result are preserved as caller->callee regardless
         of the traversal ``direction``.
         """
-        addr = self._resolve_addr(root)
-        if addr is None or not self.graph.has_node(addr):
-            return nx.DiGraph()
-        view = self._directed_view(direction)
-        keep = {addr}
-        for u, v in nx.bfs_edges(view, addr, depth_limit=max_depth):
-            keep.add(u)
-            keep.add(v)
-        return self.graph.subgraph(keep).copy()
-
-    def to_networkx(self):
-        """Return the underlying ``networkx.DiGraph`` (live, not a copy)."""
-        return self.graph
+        return self.graph.subgraph(self._bfs(root, direction, max_depth))
 
     def to_dict(self):
         """Serializable dict of nodes/edges (addresses + names only)."""
@@ -847,7 +933,7 @@ class CallGraph:
                     "name": data.get("name"),
                     "demangled": data.get("demangled"),
                 }
-                for addr, data in self.graph.nodes(data=True)
+                for addr, data in self.graph.nodes.items()
             ],
             "edges": [{"caller": u, "callee": v} for u, v in self.graph.edges],
         }
@@ -862,6 +948,7 @@ class CallGraph:
         self._expanded.clear()
         with self._dirty_lock:
             self._dirty.clear()
+            self._revision += 1
 
     # ------------------------------------------------------------------ #
     # Dunder conveniences
@@ -895,7 +982,6 @@ def get_call_graph(bv, refresh=False):
     Pass ``refresh=True`` to discard any cached graph and start fresh (useful
     after analysis has changed).
     """
-    _require_networkx()
     if not refresh:
         existing = _CACHE.get(bv)
         if existing is not None:
