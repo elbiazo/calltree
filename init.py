@@ -22,6 +22,7 @@ from binaryninja import (
 )
 from .demangle import demangle_name
 from .callgraph import (
+    discard_call_graph,
     get_call_graph,
     peek_call_graph,
     same_function as _same_func,
@@ -163,6 +164,7 @@ class CalltreeSidebarWidget(SidebarWidget):
         self.prev_location = None
         self.binary_view = None
         self.cur_func = None
+        self._rendered_name = None
         # Per-view analysis notification that flags dirty functions (see below).
         self._notification = None
         # Set by a tree's click handler to skip re-rooting the Current tab on the
@@ -287,9 +289,7 @@ class CalltreeSidebarWidget(SidebarWidget):
             return
 
         pinned_calltree = CalltreeWidget(sidebar=self)
-        cur_func_name = source_widget.cur_func_text.text()
-        if not cur_func_name or cur_func_name == "None":
-            cur_func_name = _display_func_name(bv, target_func)
+        cur_func_name = _display_func_name(bv, target_func)
         pinned_calltree.cur_func_text.setText(cur_func_name)
 
         in_depth = source_widget.in_calltree.func_depth
@@ -347,6 +347,8 @@ class CalltreeSidebarWidget(SidebarWidget):
         """
         self.cur_func = func
         self.current_calltree.cur_func_layout.cur_func = func
+        # Old Function wrappers also expose a renamed symbol's new name.
+        self._rendered_name = func.name
         self.current_calltree.cur_func_text.setText(
             _display_func_name(self.binary_view, func)
         )
@@ -400,7 +402,7 @@ class CalltreeSidebarWidget(SidebarWidget):
         )
         if (
             _same_func(new_func, prev_func)
-            and getattr(new_func, "name", None) == getattr(prev_func, "name", None)
+            and new_func.name == self._rendered_name
             and trees_synced
         ):
             self.cur_func = new_func
@@ -414,6 +416,7 @@ class CalltreeSidebarWidget(SidebarWidget):
     def notifyViewChanged(self, view_frame):
         if view_frame is None:
             self._register_notification(self.binary_view, None)
+            discard_call_graph(self.binary_view)
             self.binary_view = None
             self.cur_func = None
             self.prev_location = None

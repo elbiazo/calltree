@@ -104,9 +104,11 @@ def gather_subtree(root_func, is_caller, max_depth, max_nodes=None):
     """
     edges = []
     expanded = set()
+    if max_nodes is not None and max_nodes < 1:
+        return edges, expanded
     visited = {root_func.start}
     frontier = deque([(root_func, 0)])
-    while frontier and (max_nodes is None or len(visited) < max_nodes):
+    while frontier:
         cur, depth = frontier.popleft()
         if depth >= max_depth:
             continue
@@ -122,7 +124,7 @@ def gather_subtree(root_func, is_caller, max_depth, max_nodes=None):
             seen.add(nb.start)
             if max_nodes is not None and nb.start not in visited and len(visited) >= max_nodes:
                 capped = True
-                break
+                continue
             edges.append((cur, nb))
             if nb.start not in visited:
                 visited.add(nb.start)
@@ -472,8 +474,20 @@ class CallGraph:
             self._expand_one(func, one, max_depth, max_nodes)
         return self
 
+    def _add_within_limit(self, func, max_nodes):
+        # The cap limits new nodes, not edges between already cached nodes.
+        if (
+            max_nodes is not None
+            and len(self) >= max_nodes
+            and not self.graph.has_node(func.start)
+        ):
+            return None
+        return self.add_function(func)
+
     def _expand_one(self, func, direction, max_depth, max_nodes=None):
-        root_addr = self.add_function(func)
+        root_addr = self._add_within_limit(func, max_nodes)
+        if root_addr is None:
+            return
         key = (root_addr, direction)
         if self._expanded.get(key, -1) >= max_depth:
             return
@@ -488,20 +502,13 @@ class CallGraph:
             cur_func, depth = frontier.popleft()
             if depth >= max_depth:
                 continue
-            if max_nodes is not None and self.graph.number_of_nodes() >= max_nodes:
-                truncated = True
-                break
             node_truncated = False
             for neighbor in _dedup_by_addr(self._neighbor_funcs(cur_func, direction)):
-                if (
-                    max_nodes is not None
-                    and not self.graph.has_node(neighbor.start)
-                    and self.graph.number_of_nodes() >= max_nodes
-                ):
+                nb_addr = self._add_within_limit(neighbor, max_nodes)
+                if nb_addr is None:
                     node_truncated = True
                     truncated = True
-                    break
-                nb_addr = self.add_function(neighbor)
+                    continue
                 if direction == "callees":
                     self.graph.add_edge(cur_func.start, nb_addr)
                 else:  # neighbor calls cur_func -> caller -> callee edge
@@ -513,8 +520,6 @@ class CallGraph:
                 cur_key = (cur_func.start, direction)
                 if self._expanded.get(cur_key, -1) < 1:
                     self._expanded[cur_key] = 1
-            else:
-                break
 
         if not truncated:
             self._expanded[key] = max(self._expanded.get(key, -1), max_depth)
@@ -876,6 +881,12 @@ class CallGraph:
 
 # Per-BinaryView cache so the graph is shared/grown across navigations.
 _CACHE = weakref.WeakKeyDictionary()
+
+
+def discard_call_graph(bv):
+    """Release the cached graph and its strong references to the closed view."""
+    if bv is not None:
+        _CACHE.pop(bv, None)
 
 
 def get_call_graph(bv, refresh=False):

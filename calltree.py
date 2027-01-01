@@ -1106,11 +1106,8 @@ class CallTreeLayout(QVBoxLayout):
 
         same_func = _same_func(cur_func, self.cur_func)
 
-        # A refresh for the *same* function (e.g. switching back to the Current tab, or
-        # a re-navigation to the current address) must not discard an active search — the
-        # rebuild would wipe _match_items and drop out of search mode, leaving the search
-        # box text but a broken "no counter / can't step" state. Keep the results intact.
-        if same_func and self._search_active:
+        # Returning to Current must not clear matches or invalidate a pending expansion.
+        if same_func and (self._search_active or self._expanding):
             return
 
         self.clear(reset_func=not same_func)

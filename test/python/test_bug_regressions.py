@@ -8,6 +8,7 @@ import sys
 import types
 import unittest
 import weakref
+from unittest.mock import patch
 
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -202,6 +203,27 @@ class CallGraphRegressionTests(unittest.TestCase):
         # Boolean values must not be treated as integer addresses 0 / 1.
         cg2.mark_dirty(True)
         self.assertFalse(cg2.is_expanded(True, "callees"))
+
+    def test_node_limit_still_allows_edges_between_known_functions(self):
+        root, other, extra = [StubFunc(i, str(i)) for i in range(3)]
+        _link(root, extra)
+        _link(root, other)
+        _link(other, root)
+        cg = CallGraph(StubBV([root, other, extra]))
+        cg.add_function(root)
+        cg.add_function(other)
+        cg.expand(root, "callees", max_depth=2, max_nodes=2)
+        self.assertEqual(set(cg.to_edge_list()), {(0, 1), (1, 0)})
+        self.assertFalse(cg.is_expanded(root, "callees"))
+        self.assertTrue(cg.is_expanded(other, "callees"))
+        cg.expand(extra, max_nodes=2)
+        self.assertNotIn(extra, cg)
+        cg.expand(root, "callees", max_depth=2)
+        self.assertIn(extra, cg.callees(root))
+
+        edges, expanded = gather_subtree(root, True, max_depth=2, max_nodes=2)
+        self.assertEqual(edges, [(root, other), (other, root)])
+        self.assertEqual(expanded, {0, 1})
 
     def test_search_prunes_dead_cycle_branches_and_handles_dense_sccs(self):
         root = StubFunc(0x1000, "root")
@@ -930,7 +952,7 @@ class UIRegressionTests(unittest.TestCase):
             cls._added_path = None
         cls.pkg = importlib.import_module(cls._pkg_name)
         cls.init_mod = importlib.import_module(f"{cls._pkg_name}.init")
-        cls.ct_mod = importlib.import_module(f"{cls._pkg_name}.calltree")
+        cls.ct_mod = sys.modules[cls.init_mod.CalltreeWidget.__module__]
 
     @classmethod
     def tearDownClass(cls):
@@ -990,6 +1012,39 @@ class UIRegressionTests(unittest.TestCase):
         sidebar._refresh_current_tab()
         self.assertTrue(out_tree._search_active)
         self.assertEqual(len(out_tree._match_items), 1)
+
+    def test_expand_all_survives_refresh_after_visiting_pinned_tab(self):
+        root, child, leaf = [StubFunc(i, str(i)) for i in range(3)]
+        _link(root, child)
+        _link(child, leaf)
+        bv = StubBV([root, child, leaf])
+        sidebar = self.init_mod.CalltreeSidebarWidget("Calltree", None, bv)
+        sidebar.notifyViewChanged(self._make_view_frame(bv))
+        sidebar.set_current_function(root)
+        pane = sidebar.current_calltree.out_calltree
+        pane.header.spinbox.setValue(1)
+        sidebar.pin_current_tab()
+        pending = []
+        with patch.object(self.ct_mod, "_run_in_background", lambda _, fn: pending.append(fn)):
+            pane.expand_all()
+            sidebar.calltree_tab.setCurrentIndex(1)
+            sidebar.calltree_tab.setCurrentIndex(0)
+        pending.pop()()
+        self.assertEqual(pane.collect_edges(), [(root, child), (child, leaf)])
+
+    def test_rename_updates_current_header_and_new_pin(self):
+        root = StubFunc(0x1000, "before")
+        bv = StubBV([root])
+        sidebar = self.init_mod.CalltreeSidebarWidget("Calltree", None, bv)
+        sidebar.notifyViewChanged(self._make_view_frame(bv))
+        sidebar.notifyViewLocationChanged(None, self._make_location(0x1000, 0, root))
+        root.name = "after"
+        sidebar.notifyViewLocationChanged(None, self._make_location(0x1004, 1, root))
+        self.assertEqual(sidebar.current_calltree.cur_func_text.text(), "after")
+        root.name = "latest"
+        sidebar.pin_current_tab()
+        pinned, label = sidebar.calltree_tab.tabs[1]
+        self.assertEqual((pinned.cur_func_text.text(), label), ("latest", "latest"))
 
     def test_navigating_to_none_clears_cur_func_search_and_graph_export(self):
         main = StubFunc(0x1000, "main")
@@ -1105,6 +1160,8 @@ class UIRegressionTests(unittest.TestCase):
         sidebar = self.init_mod.CalltreeSidebarWidget("Calltree", None, None)
         sidebar.notifyViewChanged(self._make_view_frame(bv))
         self.assertEqual(len(bv.notifications), 1)
+        sidebar.set_current_function(bv.functions[0])
+        self.assertIsNotNone(self.init_mod.peek_call_graph(bv))
 
         # Closing the view (view_frame=None) unregisters notifications and drops refs.
         sidebar.notifyViewChanged(None)
