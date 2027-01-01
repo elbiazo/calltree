@@ -507,7 +507,6 @@ class CalltreeSidebarWidget(SidebarWidget):
 class CalltreeSidebarWidgetType(SidebarWidgetType):
     def __init__(self):
         root = Path(__file__).parent
-        # Tree icons created by Ardiansyah - Flaticon
         icon = QImage(str(root.joinpath("icon.png")))
 
         SidebarWidgetType.__init__(self, icon, "Calltree")
