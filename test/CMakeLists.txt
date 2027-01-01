@@ -53,7 +53,7 @@ find_program(CALLTREE_PYTHON NAMES python3 python)
 if(CALLTREE_PYTHON)
     add_test(
         NAME python_standalone_smoke
-        COMMAND ${CALLTREE_PYTHON}
+        COMMAND ${CALLTREE_PYTHON} -I -S
                 ${CMAKE_CURRENT_SOURCE_DIR}/python/standalone_smoke.py
     )
     add_test(

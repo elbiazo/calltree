@@ -39,7 +39,7 @@ Design goals, in priority order:
 calltree/
 ├── __init__.py     Package entry. Exposes the headless API; loads the UI only
 │                   when Binary Ninja's UI is enabled.
-├── callgraph.py    UI-free call-graph core: `CallGraph` (networkx-backed),
+├── callgraph.py    UI-free call-graph core: `CallGraph` and `DiGraph`,
 │                   per-BinaryView cache, dirty tracking, worker-safe `gather_subtree`.
 ├── calltree.py     Qt widgets: the per-tab layout, the two call trees, lazy
 │                   loading, search, expand-all, and click/navigation behavior.
@@ -47,7 +47,6 @@ calltree/
 │                   callbacks, dirty-tracking notification, settings registration.
 ├── demangle.py     `demangle_name(bv, name)` — MS / GNUv3 demangling helper.
 ├── plugin.json     Plugin metadata (version, min BN version, license).
-├── requirements.txt`networkx` dependency.
 └── test/           Standalone tests (CMake C++ mirror + Python examples/smoke).
 ```
 
@@ -72,7 +71,7 @@ calltree/
         └───────────────┬──────────────────────────────┘
                         │ reads / grows
         ┌───────────────▼──────────────────────────────┐
-        │  callgraph.py — CallGraph (networkx.DiGraph)  │
+        │  callgraph.py — CallGraph + DiGraph           │
         │   • lazy expand + memo, per-BV cache          │
         │   • dirty tracking, query/search/path API     │
         └───────────────────────────────────────────────┘
@@ -86,7 +85,7 @@ imported only under `binaryninja.core_ui_enabled()`.
 
 ## 3. Data model — `CallGraph` (callgraph.py)
 
-`CallGraph` wraps a `networkx.DiGraph`:
+`CallGraph` wraps Calltree's standard-library `DiGraph`:
 
 - **Node** = a function **start address** (`int`) — stable and unique.
 - **Edge** = **caller → callee**. Therefore:
@@ -94,6 +93,15 @@ imported only under `binaryninja.core_ui_enabled()`.
   - `graph.predecessors(addr)` = **callers**.
 - **Node attributes:** `name` (raw), `demangled`, `symbol_type`, `func` (the live
   `binaryninja.Function`).
+
+The graph stores attributes once per address and indexes each edge in both
+directions. Dictionary keys preserve discovery order and collapse repeated calls.
+Removing a node visits only its incident edges. `subgraph()` copies node attributes
+and all edges between the selected addresses, including self-calls and back edges.
+
+Breadth-first discovery records parents for shortest paths and can stop at a
+target. Depth-first traversal and simple-path enumeration use explicit iterator
+stacks, so long chains do not depend on Python's recursion limit.
 
 Nodes accept a `Function`, an `int` address, or a `str` name anywhere a "node"
 argument is expected (`_resolve_addr`).
@@ -134,7 +142,7 @@ call from worker threads (used by the dirty-tracking notification).
 | Search     | `search` (substring/regex, demangled/raw), `find` |
 | Paths      | `reaches`, `shortest_path`, `all_paths` |
 | Traversal  | `bfs`, `dfs`, `subgraph` |
-| Export     | `to_networkx`, `to_dict`, `to_edge_list` |
+| Export     | `to_dict`, `to_edge_list` |
 | Lifecycle  | `clear`, `mark_dirty`, `apply_dirty`, `is_expanded` |
 
 Example (Binary Ninja console):
@@ -218,7 +226,7 @@ not block the UI. The rules:
 1. **Binary Ninja reads** (`func.callees`, `func.callers`, `demangle_name`) may run
    on **any thread** — BN reads are safe, and these functions don't mutate shared
    state.
-2. **networkx and Qt are mutated on the MAIN thread ONLY.** Never touch the graph
+2. **The shared graph and Qt are mutated on the MAIN thread ONLY.** Never touch the graph
    or the item model from a worker.
 3. **Cross-thread hand-off** uses:
    - a thread-safe **dirty set** (`CallGraph.mark_dirty` under a lock), and
@@ -231,7 +239,7 @@ Helpers:
 - **`_collect_tree_rows(bv, root, is_caller, budget, needle=None)`** — the
   worker-side workhorse. It walks the whole subtree (BN reads only via
   `gather_subtree`), demangles + matches names, prunes, and returns **plain data**:
-  a pre-order list of `(func, name, is_match, level)`. It touches **no** networkx
+  a pre-order list of `(func, name, is_match, level)`. It touches **no** shared graph
   and **no** Qt, so it is safe off-thread. The main thread turns these rows into
   `BNFuncItem`s.
 
@@ -567,7 +575,7 @@ expand_all → exit search → _run_in_background:
   automatically available headlessly via `get_call_graph(bv)`.
 - **Adding a heavy UI action:** do the walk in a `_collect_tree_rows`-style worker
   (BN reads → plain data), then build Qt on the main thread via
-  `execute_on_main_thread`. Never touch networkx/Qt off-thread.
+  `execute_on_main_thread`. Never mutate the shared graph or Qt off-thread.
 - **Changing caps:** the constants in §12 are safe to tune; `calltree.max_nodes` is
   already a live setting and a template for promoting the others.
 - **Whole-program work (search/export over everything):** `CallGraph.build_all()`
