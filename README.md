@@ -10,6 +10,7 @@ Generates calltree and callgraph for a function.
 
 ## Releases
 
+* 3.2 -- Faster call trees on large binaries, a built-in call graph with no NetworkX dependency, uv installation for headless scripts, and graph, search, and navigation fixes.
 * 3.1 -- Demangling compatibility and bug fixes (BFS depth expansion, transitive dirty invalidation, cycle-safe search pruning, navigation & pinning fixes).
 * 3.0 -- Graph-backed call data + Python API, optimization, better search, big-binary support, call-graph export, recursion markers, colored/clickable graph nodes.
 * 2.1 -- Bug Fix
