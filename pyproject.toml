@@ -1,0 +1,23 @@
+[project]
+name = "calltree"
+version = "3.1"
+description = "Query Binary Ninja call graphs from Python or the Calltree sidebar"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/elbiazo/calltree"
+
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+# Binary Ninja loads the checkout itself as the plugin package.
+[tool.setuptools]
+packages = ["calltree"]
+package-dir = { calltree = "." }
+
+[tool.setuptools.package-data]
+calltree = ["plugin.json", "icon.png"]

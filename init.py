@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtGui import QImage
 
-from .calltree import CalltreeWidget
+from .ui import CalltreeWidget
 from binaryninja.settings import Settings
 from binaryninja import (
     execute_on_main_thread,
