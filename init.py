@@ -1,4 +1,5 @@
 from pathlib import Path
+import weakref
 from threading import Event
 
 from binaryninjaui import (
@@ -22,7 +23,12 @@ from binaryninja import (
     NotificationType,
 )
 from .demangle import demangle_name
-from .callgraph import get_call_graph, peek_call_graph
+from .callgraph import (
+    discard_call_graph,
+    get_call_graph,
+    peek_call_graph,
+    same_function as _same_func,
+)
 from binaryninja.flowgraph import FlowGraph, FlowGraphNode
 from binaryninja.enums import BranchType, InstructionTextTokenType, HighlightStandardColor
 from binaryninja.function import DisassemblyTextLine, InstructionTextToken
@@ -80,6 +86,20 @@ Settings().register_setting(
 )
 
 
+def _display_func_name(bv, func) -> str:
+    """Return a non-empty demangled display name for ``func`` (exception-safe)."""
+    raw = getattr(func, "name", "") or ""
+    try:
+        name = demangle_name(bv, raw) if bv is not None and raw else raw
+    except Exception:
+        name = raw
+    if not name:
+        addr = getattr(func, "start", None)
+        if isinstance(addr, int) and not isinstance(addr, bool):
+            return f"sub_{addr:x}"
+    return name or "(unnamed)"
+
+
 def _widget_alive(widget) -> bool:
     """True if the Qt C++ object behind ``widget`` still exists.
 
@@ -104,12 +124,20 @@ class _CalltreeFunctionNotification(BinaryDataNotification):
     (invoked from expand / after analysis completion).
     """
 
-    def __init__(self, bv):
+    def __init__(self, bv=None):
         super().__init__(NotificationType.FunctionUpdates)
-        self._bv = bv
+        try:
+            self._bv_ref = weakref.ref(bv) if bv is not None else None
+        except TypeError:
+            self._bv_ref = None
 
-    def _mark(self, func):
-        cg = peek_call_graph(self._bv)
+    def _mark(self, view, func):
+        bv = view if view is not None else (
+            self._bv_ref() if self._bv_ref is not None else None
+        )
+        if bv is None:
+            return
+        cg = peek_call_graph(bv)
         if cg is not None:
             try:
                 cg.mark_dirty(func.start)
@@ -117,13 +145,13 @@ class _CalltreeFunctionNotification(BinaryDataNotification):
                 pass
 
     def function_updated(self, view, func):
-        self._mark(func)
+        self._mark(view, func)
 
     def function_added(self, view, func):
-        self._mark(func)
+        self._mark(view, func)
 
     def function_removed(self, view, func):
-        self._mark(func)
+        self._mark(view, func)
 
 
 # Sidebar widgets must derive from SidebarWidget, not QWidget. SidebarWidget is a QWidget but
@@ -138,6 +166,7 @@ class CalltreeSidebarWidget(SidebarWidget):
         self.prev_location = None
         self.binary_view = None
         self.cur_func = None
+        self._rendered_name = None
         # Per-view analysis notification that flags dirty functions (see below).
         self._notification = None
         # Set by a tree's click handler to skip re-rooting the Current tab on the
@@ -185,12 +214,18 @@ class CalltreeSidebarWidget(SidebarWidget):
         Nodes are color-coded (root / incoming caller / outgoing callee) and clickable:
         each node carries a code-symbol token at the function's address, so
         double-clicking it navigates the view there."""
-        bv = self.binary_view
         widget = self.calltree_tab.currentWidget()
-        if bv is None or widget is None:
+        if widget is None:
+            return
+        bv = widget.cur_func_layout.binary_view or self.binary_view
+        if bv is None:
             return
 
-        root_func = widget.in_calltree.cur_func
+        root_func = (
+            widget.cur_func_layout.cur_func
+            or widget.in_calltree.cur_func
+            or widget.out_calltree.cur_func
+        )
         in_edges = widget.in_calltree.collect_edges()
         out_edges = widget.out_calltree.collect_edges()
 
@@ -213,7 +248,7 @@ class CalltreeSidebarWidget(SidebarWidget):
             return
 
         names = {
-            addr: demangle_name(bv, f.name) or f.name or f"sub_{addr:x}"
+            addr: _display_func_name(bv, f)
             for addr, f in funcs.items()
         }
 
@@ -243,27 +278,52 @@ class CalltreeSidebarWidget(SidebarWidget):
 
         title = "Calltree"
         if root_func is not None:
-            title = f"Calltree: {demangle_name(bv, root_func.name) or root_func.name}"
+            title = f"Calltree: {_display_func_name(bv, root_func)}"
         bv.show_graph_report(title, graph)
 
     def pin_current_tab(self):
-        if self.cur_func is not None:
-            pinned_calltree = CalltreeWidget(sidebar=self)
-            cur_func_name = self.current_calltree.cur_func_text.text()
-            pinned_calltree.cur_func_text.setText(cur_func_name)
+        source_widget = self.calltree_tab.currentWidget() or self.current_calltree
+        target_func = (
+            source_widget.cur_func_layout.cur_func
+            or source_widget.in_calltree.cur_func
+            or source_widget.out_calltree.cur_func
+        )
+        if target_func is None and source_widget is self.current_calltree:
+            target_func = self.cur_func
+        bv = source_widget.cur_func_layout.binary_view or self.binary_view
+        if target_func is None:
+            return
 
-            # TODO: find a way to do deepcopy instead of updating widget everytime
-            pinned_calltree.in_calltree.binary_view = self.binary_view
-            pinned_calltree.out_calltree.binary_view = self.binary_view
-            pinned_calltree.in_calltree.update_widget(self.cur_func, force=True)
-            pinned_calltree.out_calltree.update_widget(self.cur_func, force=True)
-            pinned_calltree.cur_func_layout.binary_view = self.binary_view
-            pinned_calltree.cur_func_layout.function = self.cur_func
+        pinned_calltree = CalltreeWidget(sidebar=self)
+        cur_func_name = _display_func_name(bv, target_func)
+        pinned_calltree.cur_func_text.setText(cur_func_name)
 
-            max_pinned_name_len = Settings().get_integer("calltree.pin_name_len")
-            self.calltree_tab.addTab(
-                pinned_calltree, cur_func_name[:max_pinned_name_len]
-            )
+        in_depth = source_widget.in_calltree.func_depth
+        out_depth = source_widget.out_calltree.func_depth
+        pinned_calltree.in_calltree.func_depth = in_depth
+        pinned_calltree.in_calltree.header.spinbox.blockSignals(True)
+        pinned_calltree.in_calltree.header.spinbox.setValue(in_depth)
+        pinned_calltree.in_calltree.header.spinbox.blockSignals(False)
+        pinned_calltree.out_calltree.func_depth = out_depth
+        pinned_calltree.out_calltree.header.spinbox.blockSignals(True)
+        pinned_calltree.out_calltree.header.spinbox.setValue(out_depth)
+        pinned_calltree.out_calltree.header.spinbox.blockSignals(False)
+
+        # TODO: find a way to do deepcopy instead of updating widget everytime
+        pinned_calltree.in_calltree.binary_view = bv
+        pinned_calltree.out_calltree.binary_view = bv
+        pinned_calltree.cur_func_layout.binary_view = bv
+        pinned_calltree.cur_func_layout.function = target_func
+        pinned_calltree.in_calltree.update_widget(target_func, force=True)
+        pinned_calltree.out_calltree.update_widget(target_func, force=True)
+
+        max_pinned_name_len = Settings().get_integer("calltree.pin_name_len")
+        tab_label = (
+            cur_func_name[:max_pinned_name_len]
+            if max_pinned_name_len > 0
+            else cur_func_name
+        )
+        self.calltree_tab.addTab(pinned_calltree, tab_label)
 
     def _refresh_current_tab(self):
         """Rebuild the Current tab's caller/callee trees for the latest function.
@@ -294,8 +354,10 @@ class CalltreeSidebarWidget(SidebarWidget):
         """
         self.cur_func = func
         self.current_calltree.cur_func_layout.function = func
+        # Old Function wrappers also expose a renamed symbol's new name.
+        self._rendered_name = func.name
         self.current_calltree.cur_func_text.setText(
-            demangle_name(self.binary_view, func.name)
+            _display_func_name(self.binary_view, func)
         )
         self.current_calltree.in_calltree.update_widget(func)
         self.current_calltree.out_calltree.update_widget(func)
@@ -303,6 +365,7 @@ class CalltreeSidebarWidget(SidebarWidget):
     def _clear_current_function(self):
         self.prev_location = None
         self.cur_func = None
+        self._rendered_name = None
         self.current_calltree.cur_func_layout.function = None
         self.current_calltree.cur_func_text.setText("None")
         self.current_calltree.in_calltree.clear()
@@ -336,10 +399,6 @@ class CalltreeSidebarWidget(SidebarWidget):
         if func is None:
             self._clear_current_function()
             return
-        # Cursor motion within a function must not restart a pending tree walk.
-        if self.cur_func is not None and func.start == self.cur_func.start:
-            self.prev_location = extract_location_info(location)
-            return
 
         if self.prev_location:
             offset, index, *_ = self.prev_location
@@ -348,6 +407,21 @@ class CalltreeSidebarWidget(SidebarWidget):
                 # InstrIndex. Update previous and do not take any further actions
                 self.prev_location = extract_location_info(location)
                 return
+
+        prev_func = self.cur_func
+        trees_synced = (
+            not self.current_calltree.in_calltree.treeview.isVisible()
+            or _same_func(func, self.current_calltree.in_calltree.cur_func)
+        )
+        if (
+            _same_func(func, prev_func)
+            and func.name == self._rendered_name
+            and trees_synced
+        ):
+            self.cur_func = func
+            self.current_calltree.cur_func_layout.function = func
+            self.prev_location = extract_location_info(location)
+            return
 
         self.set_current_function(func)
         self.prev_location = extract_location_info(location)
@@ -363,7 +437,10 @@ class CalltreeSidebarWidget(SidebarWidget):
         old_binaryview = self.binary_view
         self.binary_view = new_binaryview
         self.datatype.setText(view_frame.getCurrentView() if view_frame else "None")
-        self.data = view_frame.getCurrentViewInterface().getData() if view_frame else None
+        view = view_frame.getCurrentViewInterface() if view_frame else None
+        self.data = view.getData() if view is not None else new_binaryview
+        if new_binaryview is None:
+            discard_call_graph(old_binaryview)
         self.current_calltree.in_calltree.binary_view = self.binary_view
         self.current_calltree.out_calltree.binary_view = self.binary_view
         self.current_calltree.cur_func_layout.binary_view = self.binary_view

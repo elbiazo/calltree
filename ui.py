@@ -42,7 +42,7 @@ from binaryninja.enums import SymbolType
 from binaryninjaui import getThemeColor
 
 
-from .callgraph import describe_function, get_call_graph
+from .callgraph import describe_function, get_call_graph, same_function as _same_func
 from .demangle import demangle_name
 from .treewalk import collect_rows, prepare_tree
 
@@ -313,6 +313,14 @@ class CurrentFunctionNameLayout(QHBoxLayout):
         self.addWidget(self.pin_button)
         self.addWidget(self.close_button)
 
+    @property
+    def cur_func(self):
+        return self.function
+
+    @cur_func.setter
+    def cur_func(self, func):
+        self.function = func
+
     def preview_func(self, event):
         """Single click: navigate the main view to the function without re-rooting
         the Current tab. skip_next_update is only armed when the navigation will
@@ -472,6 +480,10 @@ class CallTreeLayout(QVBoxLayout):
         self.cur_func = None
         self.binary_view = None
         self._expanding = False
+        self._expanding_func = None
+        self._expand_token = 0
+        self._rows_generation = 0
+        self._build_gen = 0
         self._search_active = False
         self._auto_expanding = False
         self._collapsed = False
@@ -533,11 +545,16 @@ class CallTreeLayout(QVBoxLayout):
             return
         if self.cur_func is None or self.binary_view is None:
             return
+        self._expand_token += 1
+        self._expanding = False
+        self._expanding_func = None
         self._search_active = True
         self._show_info("Searching all calls…")
         self._request_rows(text.lower())
 
     def _request_rows(self, needle=None):
+        self._rows_generation += 1
+        generation = self._rows_generation
         target, is_caller, bv = self.cur_func, self.is_caller, self.binary_view
         budget = SEARCH_TREE_NODES if needle is not None else EXPAND_ALL_NODES
         title = "Calltree: searching all calls" if needle else "Calltree: expanding call tree"
@@ -553,8 +570,11 @@ class CallTreeLayout(QVBoxLayout):
             return collect_rows(target, is_caller, budget, get_name, cancelled, needle)
 
         def apply(rows):
+            if generation != self._rows_generation:
+                return
             self.model.removeRow(0)  # loading indicator
             self._expanding = False
+            self._expanding_func = None
             if rows is None:
                 self._append_info(self.model.invisibleRootItem(), "Could not load calls")
             elif not rows:
@@ -655,9 +675,12 @@ class CallTreeLayout(QVBoxLayout):
         root.appendRow(item)
 
     def _reset_model(self):
+        self._build_gen += 1
+        self._rows_generation += 1
         self._cancel.set()
         self._cancel = Event()
         self._expanding = False
+        self._expanding_func = None
         self._collapsed = False
         self.proxy_model.setFilterRegularExpression("")
         self.model.clear()
@@ -677,11 +700,19 @@ class CallTreeLayout(QVBoxLayout):
         """Show the entire reachable call subtree (ignoring the depth setting and the
         auto-expand cap), bounded by EXPAND_ALL_NODES. The heavy walk runs on a
         background thread; the tree is built on the main thread when it finishes."""
-        if self._expanding or self.cur_func is None or self.binary_view is None:
+        if self.cur_func is None or self.binary_view is None:
             return
+        if self._expanding and _same_func(self._expanding_func, self.cur_func):
+            return
+        if hasattr(self, "util") and self.util.func_filter.text():
+            self.util.func_filter.blockSignals(True)
+            self.util.func_filter.clear()
+            self.util.func_filter.blockSignals(False)
         self._search_active = False  # + overrides a shown search result
-        self._show_info("Loading…")  # feedback while the full (big) tree walk runs
+        self._expand_token += 1
+        self._show_info("Loading…")
         self._expanding = True
+        self._expanding_func = self.cur_func
         self._request_rows()
 
     def collapse_all(self):
@@ -750,8 +781,10 @@ class CallTreeLayout(QVBoxLayout):
         owner.preview_cancel.set()
         item = self.model.itemFromIndex(self.proxy_model.mapToSource(index))
         func = getattr(item, "func", None)
-        if func is None:
+        if func is None or self.binary_view is None:
             return
+        if self.sidebar is not None:
+            self.sidebar.set_current_function(func)
         self._request_skip_update(False)
         self.binary_view.navigate(self.binary_view.view, func.start)
 
@@ -1026,21 +1059,13 @@ class CallTreeLayout(QVBoxLayout):
         if not force and not self.treeview.isVisible():
             return
 
-        # A refresh for the *same* function (e.g. switching back to the Current tab, or
-        # a re-navigation to the current address) must not discard an active search — the
-        # rebuild would wipe _match_items and drop out of search mode, leaving the search
-        # box text but a broken "no counter / can't step" state. Keep the results intact.
-        if cur_func is self.cur_func and self._search_active:
+        same_func = _same_func(cur_func, self.cur_func)
+
+        # Returning to Current must not clear matches or invalidate a pending expansion.
+        if same_func and (self._search_active or self._expanding):
             return
 
-        # Switching to a different function resets the search box (without re-triggering
-        # its textChanged -> search-clear handler).
-        if cur_func is not self.cur_func and self.util.func_filter.text():
-            self.util.func_filter.blockSignals(True)
-            self.util.func_filter.clear()
-            self.util.func_filter.blockSignals(False)
-
-        self.clear()
+        self.clear(reset_func=not same_func)
         self.cur_func = cur_func
 
         if self.func_depth <= 0:
@@ -1057,9 +1082,15 @@ class CallTreeLayout(QVBoxLayout):
 
         self._request_page(None, cur_func, 0, {cur_func.start})
 
-    def clear(self):
+    def clear(self, reset_func: bool = True):
         self._search_active = False
-        self.cur_func = None
+        self._expand_token += 1
+        if reset_func:
+            self.cur_func = None
+            if hasattr(self, "util") and self.util.func_filter.text():
+                self.util.func_filter.blockSignals(True)
+                self.util.func_filter.clear()
+                self.util.func_filter.blockSignals(False)
         self._reset_model()
 
     def set_label(self, label_name):
