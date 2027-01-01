@@ -171,7 +171,7 @@ CalltreeSidebarWidget (init.py)                 ← Binary Ninja SidebarWidget
     └── "<pinned>" → CalltreeWidget (snapshots) ← frozen at pin time
 
 CalltreeWidget (ui.py)                          ← one tab
-├── CurrentFunctionNameLayout   [function name ······ [graph] | [pin] [close]]
+├── CurrentFunctionNameLayout   Root Function / [function name ······ [graph] [pin] [close]]
 ├── CallTreeLayout  is_caller=True   ("Incoming Calls")
 └── CallTreeLayout  is_caller=False  ("Outgoing Calls")
 
@@ -185,8 +185,9 @@ CallTreeLayout (ui.py)                          ← one tree
 The **`CallTreeHeaderLayout`** row carries the pane's `"<direction> Calls"` label plus
 the depth spinbox and expand/collapse controls (the tree's own column header is hidden
 via `setHeaderHidden(True)`). The **`CallTreeUtilLayout`** row below the tree keeps just
-the search box, match counter and prev/next. Both rows use the same 25×25 buttons so they
-are the same height.
+the search box, match counter and prev/next. Both rows use the same compact native
+toolbar buttons. The counter takes no space when idle, and prev/next are unavailable
+until there are matches to navigate.
 
 - **`BNFuncItem`** is the tree row: it holds `func`, `level` (1-based depth),
   `loaded` (children populated?) and `expandable` (may have children?). A
@@ -195,7 +196,7 @@ are the same height.
 - **`CurrentFunctionNameLayout`** is the per-tab header: the clickable, read-only
   function-name field (`_FuncNameLineEdit`, single click previews / double click commits,
   full name in a tooltip) that stretches to fill the row, plus a right-aligned toolbar
-  `[graph] | [pin] [close]` (25×25 buttons, `_add_toolbar`) that drives the owning sidebar
+  `[graph] [pin] [close]` that drives the owning sidebar
   (`create_call_graph` / `pin_current_tab` / `remove_current_tab`).
 - **`CallTreeUtilLayout`** wires the search controls to `CallTreeLayout`. Search is
   triggered by **Enter** in the box (there is no search button); the box's built-in **×**
