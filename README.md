@@ -38,13 +38,14 @@ Calltree is a plugin that generates call tree for a function. It is an alternati
 
 - **Incoming Calls** (callers) and **Outgoing Calls** (callees) panes, each rooted on
   the current function and updated as you navigate.
-- **Lazy, bounded rendering** — trees load on demand and auto-expand only to a
-  configurable depth, so even large binaries stay responsive; deeper levels load as you
-  expand them.
+- **Background loading** — Calltree reads call lists and function names on a worker,
+  then adds rows in small batches. Moving to a different function cancels obsolete
+  work. By default, each pane expands up to **24 levels** or **3,000 function rows**,
+  whichever comes first. The row limit includes direct callers and callees.
 - **Recursion marker** — a call back into an ancestor (e.g. `_ping → _pong → _ping`) is
   shown as a leaf with a recursion icon, so cycles are obvious and never expand forever.
-- **Clickable "… N more"** — when a function has more children than the display cap, a
-  "… N more" row loads all the remaining children on click.
+- **Clickable "… N more"** — each click loads up to 500 more children, so opening
+  a function with thousands of callers doesn't build the entire list at once.
 - **Manual deep-expand** — clicking a node's expand arrow drills one level deeper even
   past the auto-expand depth, so you can follow a single path arbitrarily deep without
   expanding the whole tree.
@@ -56,19 +57,20 @@ Each pane has a **header row** and, below the tree, a **search row**:
 
 - **Header row** — `[<direction> Calls ········· [depth] [+] [−]]`: the pane label plus
   the **depth** spinbox (how many levels auto-expand on navigation) and the **+**
-  expand-all / **−** collapse buttons (`+` reveals the entire reachable subtree, `−`
-  collapses it).
+  expand-all / **−** collapse buttons (`+` ignores the depth setting and shows up to
+  5,000 rows, `−` collapses them).
 - **Search row** — `[search box ×] [x of y] [↑] [↓]`: type a name and press **Enter** to
   search the **entire** call subtree by name (ignoring depth / node caps). The tree is
   pruned to just the paths leading to matches, each branch **ending at its match** (matches
   in **bold**). The built-in **×** clear button (or emptying the box) drops the search and
   restores the normal tree. The `x of y` counter (shown only while searching) and the
   **↑ / ↓** buttons cycle through matches, centering each; **"No matches"** is shown when
-  nothing matches.
+  nothing matches. Search checks the whole reachable subtree, but displays at
+  most 20,000 rows including the paths to matches.
 
 Panes also show explicit placeholders: **"No functions"** (no callers/callees in that
-direction), **"Depth is 0"** (depth set to 0), and **"Loading…"** while a large expand-all
-walk runs in the background.
+direction), **"Depth is 0"** (depth set to 0), and **"Loading…"** while the worker
+prepares rows.
 
 ### Call graph export
 
@@ -80,8 +82,9 @@ walk runs in the background.
 
 ### Navigation & tabs
 
-- **Single click** previews (navigates the disassembly without re-rooting the Current
-  tab); **double click** commits (navigates *and* re-roots the Current tab).
+- **Single click** previews a call site without re-rooting the Current tab. The
+  lookup runs in the background. **Double click** cancels a pending preview and
+  re-roots the Current tab on the selected function.
 - **Pin** the current call tree into a new tab to keep a snapshot while you keep
   navigating; remove a pinned tab with the close button.
 

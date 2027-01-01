@@ -112,6 +112,17 @@ def _safe_demangle(bv, name):
         return name
 
 
+def describe_function(bv, func):
+    """Read node attributes without touching the shared graph or the UI."""
+    name = func.name
+    return {
+        "name": name,
+        "demangled": _safe_demangle(bv, name),
+        "symbol_type": getattr(getattr(func, "symbol", None), "type", None),
+        "func": func,
+    }
+
+
 def _dedup_by_addr(funcs):
     """Deduplicate function-like objects by start address (order-preserving)."""
     seen = {}
@@ -174,22 +185,18 @@ class CallGraph:
         # Addresses flagged changed (thread-safe); applied on the main thread.
         self._dirty = set()
         self._dirty_lock = threading.Lock()
+        self._revision = 0
 
     # ------------------------------------------------------------------ #
     # Node / resolution helpers
     # ------------------------------------------------------------------ #
-    def add_function(self, func):
+    def add_function(self, func, data=None):
         """Add ``func`` as a node (if new) and return its start address."""
         addr = func.start
         if not self.graph.has_node(addr):
-            name = func.name
-            self.graph.add_node(
-                addr,
-                name=name,
-                demangled=_safe_demangle(self.bv, name),
-                symbol_type=getattr(getattr(func, "symbol", None), "type", None),
-                func=func,
-            )
+            if data is None:
+                data = describe_function(self.bv, func)
+            self.graph.add_node(addr, **data)
         return addr
 
     def _resolve_addr(self, node):
@@ -305,6 +312,7 @@ class CallGraph:
         with self._dirty_lock:
             if not self._dirty:
                 return
+            self._revision += 1
             dirty = list(self._dirty)
             self._dirty.clear()
         for addr in dirty:
@@ -316,6 +324,16 @@ class CallGraph:
                 self.graph.remove_node(addr)
             self._expanded.pop((addr, "callees"), None)
             self._expanded.pop((addr, "callers"), None)
+
+    def begin_page(self):
+        """Apply older updates before a worker starts reading this view."""
+        self.apply_dirty()
+        return self._revision
+
+    def page_is_current(self, revision, addresses):
+        """Check both pending notifications and updates consumed by another pane."""
+        with self._dirty_lock:
+            return revision == self._revision and self._dirty.isdisjoint(addresses)
 
     def is_expanded(self, func, direction, min_depth=1):
         """True if ``func``'s ``direction`` neighbors are already in the graph.
@@ -599,6 +617,7 @@ class CallGraph:
         self._expanded.clear()
         with self._dirty_lock:
             self._dirty.clear()
+            self._revision += 1
 
     # ------------------------------------------------------------------ #
     # Dunder conveniences

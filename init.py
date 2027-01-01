@@ -1,4 +1,6 @@
 from pathlib import Path
+from threading import Event
+
 from binaryninjaui import (
     UIActionHandler,
     SidebarWidget,
@@ -32,8 +34,8 @@ Settings().register_setting(
     {
         "title" : "Initial Function Incoming Depth",
         "type" : "number",
-        "default" : 10,
-        "description" : "Initial Function Incoming Depth",
+        "default" : 24,
+        "description" : "Levels of callers to expand on navigation, subject to Max Auto-Expand Nodes. Set to 0 to skip loading callers.",
         "ignore" : ["SettingsProjectScope", "SettingsResourceScope"]
     }
     """,
@@ -44,8 +46,8 @@ Settings().register_setting(
     {
         "title" : "Initial Function Outgoing Depth",
         "type" : "number",
-        "default" : 10,
-        "description" : "Initial Function Outgoing Depth",
+        "default" : 24,
+        "description" : "Levels of callees to expand on navigation, subject to Max Auto-Expand Nodes. Set to 0 to skip loading callees.",
         "ignore" : ["SettingsProjectScope", "SettingsResourceScope"]
     }
     """,
@@ -141,6 +143,8 @@ class CalltreeSidebarWidget(SidebarWidget):
         # Set by a tree's click handler to skip re-rooting the Current tab on the
         # next view-location change (see notifyViewLocationChanged).
         self.skip_next_update = False
+        # A preview from either pane or a pinned tab can move the same view.
+        self.preview_cancel = Event()
 
         calltree_layout = QVBoxLayout()
 
@@ -170,7 +174,9 @@ class CalltreeSidebarWidget(SidebarWidget):
         # never remove current tab
         cur_tab_index = self.calltree_tab.currentIndex()
         if cur_tab_index != 0:
+            widget = self.calltree_tab.currentWidget()
             self.calltree_tab.removeTab(cur_tab_index)
+            widget.deleteLater()
 
     def create_call_graph(self):
         """Open a Binary Ninja FlowGraph of every function currently shown in the
@@ -252,6 +258,7 @@ class CalltreeSidebarWidget(SidebarWidget):
             pinned_calltree.in_calltree.update_widget(self.cur_func, force=True)
             pinned_calltree.out_calltree.update_widget(self.cur_func, force=True)
             pinned_calltree.cur_func_layout.binary_view = self.binary_view
+            pinned_calltree.cur_func_layout.function = self.cur_func
 
             max_pinned_name_len = Settings().get_integer("calltree.pin_name_len")
             self.calltree_tab.addTab(
@@ -270,6 +277,7 @@ class CalltreeSidebarWidget(SidebarWidget):
             self.current_calltree.out_calltree.update_widget(self.cur_func, force=True)
 
     def _on_tab_changed(self, index):
+        self.preview_cancel.set()
         if index == 0:
             self._refresh_current_tab()
 
@@ -285,13 +293,24 @@ class CalltreeSidebarWidget(SidebarWidget):
         _refresh_current_tab on the next show; the label is always updated.
         """
         self.cur_func = func
+        self.current_calltree.cur_func_layout.function = func
         self.current_calltree.cur_func_text.setText(
             demangle_name(self.binary_view, func.name)
         )
         self.current_calltree.in_calltree.update_widget(func)
         self.current_calltree.out_calltree.update_widget(func)
 
+    def _clear_current_function(self):
+        self.prev_location = None
+        self.cur_func = None
+        self.current_calltree.cur_func_layout.function = None
+        self.current_calltree.cur_func_text.setText("None")
+        self.current_calltree.in_calltree.clear()
+        self.current_calltree.out_calltree.clear()
+
     def notifyViewLocationChanged(self, view, location):
+        self.preview_cancel.set()
+
         def extract_location_info(location):
             # make a copy of location values so that they are retained after
             # location object is freed
@@ -313,12 +332,13 @@ class CalltreeSidebarWidget(SidebarWidget):
             self.prev_location = extract_location_info(location)
             return
 
-        self.cur_func = location.getFunction()
-        if self.cur_func is None:
-            self.prev_location = None
-            self.current_calltree.cur_func_text.setText("None")
-            self.current_calltree.in_calltree.clear()
-            self.current_calltree.out_calltree.clear()
+        func = location.getFunction()
+        if func is None:
+            self._clear_current_function()
+            return
+        # Cursor motion within a function must not restart a pending tree walk.
+        if self.cur_func is not None and func.start == self.cur_func.start:
+            self.prev_location = extract_location_info(location)
             return
 
         if self.prev_location:
@@ -329,25 +349,21 @@ class CalltreeSidebarWidget(SidebarWidget):
                 self.prev_location = extract_location_info(location)
                 return
 
-        self.set_current_function(self.cur_func)
+        self.set_current_function(func)
         self.prev_location = extract_location_info(location)
 
     def notifyViewChanged(self, view_frame):
-        if view_frame is None:
-            self.datatype.setText("None")
-            self.data = None
-            return
-
-        new_binaryview = view_frame.actionContext().binaryView
+        new_binaryview = view_frame.actionContext().binaryView if view_frame else None
         if self.binary_view == new_binaryview:
             return
 
         # only update if view has changed
+        self.preview_cancel.set()
+        self._clear_current_function()
         old_binaryview = self.binary_view
         self.binary_view = new_binaryview
-        self.datatype.setText(view_frame.getCurrentView())
-        view = view_frame.getCurrentViewInterface()
-        self.data = view.getData()
+        self.datatype.setText(view_frame.getCurrentView() if view_frame else "None")
+        self.data = view_frame.getCurrentViewInterface().getData() if view_frame else None
         self.current_calltree.in_calltree.binary_view = self.binary_view
         self.current_calltree.out_calltree.binary_view = self.binary_view
         self.current_calltree.cur_func_layout.binary_view = self.binary_view
